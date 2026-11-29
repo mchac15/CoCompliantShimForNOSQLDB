@@ -47,6 +47,8 @@
 \newcommand{\supervisorname}{<name of DIAS member>}
 \newcommand{\reportdate}{<date>}
 
+\hypersetup{pdftitle={\reporttitle}, pdfauthor={\studentname}}
+
 \begin{document}
 
 \input{titlepage}
@@ -56,16 +58,25 @@
 \addcontentsline{toc}{chapter}{Acknowledgments}
 \input{chapters/acknowledgments}
 
+\bigskip
+\noindent\textit{Lausanne, \reportdate}\hfill\studentname
+
 \chapter*{Abstract}
 \addcontentsline{toc}{chapter}{Abstract}
 \input{chapters/abstract}
 
 \renewcommand{\contentsname}{Contents}
+\clearpage
+\pdfbookmark{\contentsname}{toc}
 \tableofcontents
 
 \chapter{Introduction and Related Work}
 \label{ch:introduction}
 \input{chapters/introduction}
+
+\chapter{Background}
+\label{ch:background}
+\input{chapters/background}
 
 \chapter{Algorithm Design}
 \label{ch:design}
@@ -89,5 +100,11 @@
 \addcontentsline{toc}{chapter}{Bibliography}
 \bibliographystyle{plain}
 \bibliography{references}
+
+% Appendices are optional
+% \appendix
+% \chapter{...}
+% \label{app:...}
+% \input{chapters/appendix}
 
 \end{document}
