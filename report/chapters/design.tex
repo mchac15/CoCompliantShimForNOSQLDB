@@ -1,14 +1,25 @@
-% Outline: one comment per paragraph (what it says). Replace each with prose.
+This chapter presents the design of the speculative shim. \Cref{sec:design-overview} describes
+where the shim sits and what it offers, and \cref{sec:data-structures} the data structures it
+keeps. \Cref{sec:lock-acquisition,sec:upgrades} follow a subtransaction through its execution,
+\cref{sec:termination} through its termination, and \cref{sec:deadlocks,sec:limiting-speculation}
+cover deadlocks and the limits on speculation. \Cref{sec:correctness} argues why the design is
+correct.
 
 \section{Overview}
 \label{sec:design-overview}
 
-% P1: One shim per data source (node + database). It sits between the 2PC participants and the
-%     NoSQL store, runs every subtransaction that touches the store, and is the only path to it.
-%     The store is a black box: read(k) and a blind write(k, v).
+The system runs one shim per data source, a data source being a node together with a database.
+The shim sits between the 2PC participants and the NoSQL store, and every subtransaction that
+accesses the store goes through it. The shim treats the store as a black box that offers only two
+operations: reading the value of a key, and blindly writing a value to a key, with no atomicity
+across keys. A key stands for a pair (table, key), so one shim covers all the tables of its
+database.
 
-% P2: The interface (Table): the client side sends start, get/put (and get_for_update), end;
-%     the coordinator sends prepare, commit, abort. The shim never runs client code.
+The shim exposes the requests of \cref{tab:interface}. The client side opens a subtransaction with
+\texttt{start}, sends one \texttt{get}, \texttt{get\_for\_update} or \texttt{put} per operation,
+and closes it with \texttt{end} once it has sent its last operation. The coordinator then drives
+2PC with \texttt{prepare}, followed by \texttt{commit} or \texttt{abort}. The shim never receives or
+runs client code: a subtransaction reaches it only as this sequence of requests.
 
 \begin{table}[ht]
   \centering
@@ -30,51 +41,82 @@
   \label{tab:interface}
 \end{table}
 
-% P3: The lifecycle of a subtransaction (Figure: state machine):
-%     started -> executed -> prepared -> committing -> committed, and must_abort / aborted.
-%     executed = its writes are final (the speculation point); committing = decided.
-% \begin{figure}[ht] ... state machine ... \label{fig:lifecycle} \end{figure}
+A subtransaction goes through the following states. It is \texttt{started} from \texttt{start}
+on, and becomes \texttt{executed} at \texttt{end}: from that point on its writes are final, which
+makes \texttt{executed} the \emph{speculation point}. It becomes \texttt{prepared} when it votes
+YES, \texttt{committing} once the coordinator has decided to commit it and while its writes are
+applied to the store, and finally \texttt{committed}. On the failure path, a subtransaction is
+\texttt{must\_abort} when another transaction has doomed it, either through a cascade or to
+prevent a deadlock, and \texttt{aborted} once it has released its locks.
+% \begin{figure}[ht] ... state machine of the lifecycle ... \label{fig:lifecycle} \end{figure}
 
-% P4: Assumptions: no crashes (no logging), the coordinator sends the requests of one
-%     subtransaction one at a time, prepare/commit/abort may come at any time.
+The design relies on three assumptions. First, the shim does not crash: its state is volatile and
+nothing is logged, so crash recovery is out of scope. Second, the requests of one subtransaction
+are sent one at a time, each only after the previous one has returned; the client driver enforces
+this. Third, \texttt{prepare}, \texttt{commit} and \texttt{abort} may arrive at any time, even while
+an operation is running, and an \texttt{abort} may even arrive before the \texttt{start}, in which
+case the shim remembers the aborted identifier so that the late \texttt{start} fails.
 
 \section{Data Structures}
 \label{sec:data-structures}
 
-% P1: locks_map: a hash map from (table, key) to a chain. A chain is a doubly linked list of
-%     lock nodes in arrival order, and that order is the required commit order: this is how
-%     the shim enforces CO (Figure: one chain).
-% \begin{figure}[ht] ... example chain: S{T1,T2} -> X{T3} -> S{T4} ... \label{fig:chain} \end{figure}
+The central data structure is the \emph{lock map}, a concurrent hash map from each key to a
+\emph{chain}. A chain is a doubly linked list of \emph{lock nodes} in the order in which they
+arrived. This order is the conflict order on the key, and therefore the order in which the holders
+of the nodes must commit: the chains are how the shim enforces CO. A chain is created when the
+first transaction locks its key and removed once its last node leaves.
+% \begin{figure}[ht] ... example chain, e.g. S{T1,T2} -> X{T3} -> S{T4} ... \label{fig:chain} \end{figure}
 
-% P2: Lock nodes: SHARED nodes hold several readers (consecutive readers join the same node),
-%     EXCLUSIVE nodes one writer. Flags: upgraded (the holder read the key before writing it,
-%     Section upgrades) and granted (the holders past the wait, Section cascades).
+A lock node is either SHARED or EXCLUSIVE. Consecutive readers join the same SHARED node, so a
+SHARED node can have several holders, whereas every writer gets an EXCLUSIVE node of its own, and
+so does a reader that arrives behind one. Each node carries two flags. The \texttt{upgraded} flag
+records that the holder of an EXCLUSIVE node read the key before writing it
+(\cref{sec:upgrades}); a node without it is a \emph{blind write}, which depends on no earlier value
+of the key. The \texttt{granted} set records which holders have gone past the wait for their lock,
+and so may have read the key (\cref{sec:termination}).
 
-% P3: The transaction record: status, locks held (key -> node), age (from the global
-%     transaction id), write buffer, read buffer.
+Each transaction keeps a record with its status, the locks it holds (for each key, its node), its
+age (\cref{sec:deadlocks}), a \emph{write buffer} and a \emph{read buffer}.
 
-% P4: Why a write buffer: nothing reaches the store before commit, so an abort has nothing to
-%     undo and the store never holds uncommitted data; and it is what lets a transaction
-%     speculate on writes, not only reads (its writes are buffered behind those ahead).
+The write buffer holds the transaction's writes until it commits, instead of applying them to the
+store in place. Nothing reaches the store before commit, so an abort has nothing to undo: the
+buffer is simply discarded, and the store never holds uncommitted data. The write buffer is also
+what lets a transaction speculate on writes and not only on reads: a transaction can write a key
+while the writer ahead of it has not committed yet, because both writes stay buffered and reach the
+store in commit order.
 
-% P5: Why a read buffer: a repeated read returns the same value without walking the chain or
-%     reading the store again.
+The read buffer records the value each read returned. A repeated read of the same key returns it
+directly, without walking the chain or reading the store again. The cached value never goes stale:
+while the transaction holds its lock, the version it can see does not change, since a writer ahead
+that commits leaves the same value in the store, and a writer ahead that aborts dooms the reader.
 
 \section{Lock Acquisition and Speculation}
 \label{sec:lock-acquisition}
 
-% P1: Acquiring a lock (Algorithm lock): join the last node (SHARED behind SHARED) or append a
-%     new one, then wait until every holder of the node ahead reached the speculation point.
+\Cref{alg:lock} shows how a transaction acquires a lock. It first joins the last node of the
+key's chain if both are SHARED, and otherwise appends a new node. It then waits until every holder
+of the node directly ahead of its own has reached a state in \textsc{Ready}. Waiting for the node
+directly ahead suffices, since the holders of that node were themselves granted only once the node
+ahead of them was ready. The node ahead changes while the transaction waits, as nodes leave the
+chain when their holders commit or abort, so the wait re-reads it on every wake-up. Once the
+predecessor is ready and the fanout cap admits the grant (\cref{sec:limiting-speculation}), the
+transaction is recorded as granted and proceeds.
 
-% P2: Speculative vs non-speculative: the only difference is the set READY the wait checks:
-%     {executed, prepared, committing, committed} vs {committed}. Same code otherwise, which is
-%     why the evaluation isolates the effect of speculation.
+The only difference between the speculative and the non-speculative shim is the set
+\textsc{Ready}. In the speculative shim it contains \texttt{executed}, \texttt{prepared},
+\texttt{committing} and \texttt{committed}: a lock is granted as soon as the transactions ahead
+have finished executing. In the non-speculative shim it contains only \texttt{committed}, which
+yields plain strict two-phase locking: no transaction ever runs on uncommitted data, and no abort
+ever cascades. Since the two shims share all the rest of the code, the evaluation isolates the
+effect of speculation alone.
 
-% P3: Reads: own write buffer, then read buffer, then the write buffer of the nearest
-%     uncommitted writer ahead in the chain (final, since it is executed), then the store
-%     (a committed writer applied its buffer before leaving the chain).
-
-% P4: Writes: buffered in the transaction's write buffer, applied at commit.
+A read returns, in this order: the transaction's own buffered write to the key; the value in its
+read buffer; the buffered write of the nearest EXCLUSIVE node ahead in the chain whose holder wrote
+the key; and otherwise the value in the store. Reading another transaction's write buffer is safe,
+since a lock is granted only once every holder ahead has executed, so that buffer is final. If no
+writer is left ahead, the last writer has committed and applied its buffer to the store before
+leaving the chain, so the store holds the right value. A write only goes into the transaction's
+write buffer.
 
 \begin{algorithm}[ht]
   \caption{Lock acquisition (simplified).}
@@ -109,35 +151,58 @@
 \section{Lock Upgrades and Get-for-Update}
 \label{sec:upgrades}
 
-% P1: The problem: a reader that later writes the key must move to an EXCLUSIVE node. Invariant:
-%     it may cross readers but never a writer, otherwise its read is stale when its write takes
-%     effect (lost update).
+A transaction that has read a key and later writes it must turn its SHARED lock into an EXCLUSIVE
+one. Such an upgrade may move the transaction in the chain, but only across readers, never across a
+writer: if it moved behind a writer, the value it read would be stale by the time its own write
+takes effect, and the writer's update would be lost.
 
-% P2: The cases: (1) sole holder of its node, nothing but a blind writer behind: flip in place;
-%     (2) otherwise a new EXCLUSIVE node right behind the readers queued after it, (3a) in front
-%     of a blind writer, which then also waits for it; (3b) if the writer behind upgraded too
-%     (read-modify-write vs read-modify-write), the later upgrader aborts. This is what the
-%     upgraded flag is for (Figure: the cases).
+The upgrade first skips the readers queued behind the transaction's node, and then distinguishes
+the following cases, according to what follows them. If the transaction is the only holder of its
+node and at most a blind writer follows, the node simply becomes EXCLUSIVE in place. Otherwise the
+transaction leaves its node and takes a new EXCLUSIVE node right behind the readers: at the end of
+the chain, or in front of a blind writer, which then also waits for it. Going in front of a blind
+writer is harmless, since that writer read nothing and does not care which value it overwrites. If
+the writer that follows has itself upgraded, however, both transactions read the key and both want
+to write it, and whichever goes first makes the other's read stale. One of the two must abort, and
+it is the transaction that upgrades later. The \texttt{upgraded} flag is what tells these two cases
+apart.
 
-% P3: Get-for-update: the transaction says up front that it will write the key, takes the
-%     EXCLUSIVE lock directly (node marked upgraded), and so needs no upgrade: two
-%     read-modify-writes queue instead of one aborting in case 3b.
+Get-for-update avoids most of these upgrades. A transaction that reads a key it intends to write
+announces it, like \texttt{SELECT ... FOR UPDATE} in SQL, and takes the EXCLUSIVE lock right away,
+on a node marked \texttt{upgraded} since its holder reads the key. Its later write needs no upgrade,
+and two read-modify-writes of the same key simply queue one behind the other instead of one of them
+aborting. A speculative read skips such a node if its holder did not write the key in the end.
 
 \section{Prepare, Commit and Cascading Aborts}
 \label{sec:termination}
 
-% P1: Prepare (Algorithm prepare): for each key, wait until every holder of the node ahead
-%     committed, then CAS executed -> prepared and vote YES. This is where chain order becomes
-%     commit order, i.e. CO. A prepared transaction is final: nothing may abort it anymore.
+\Cref{alg:prepare} shows how a transaction prepares. For each of its keys, it waits until every
+holder of the node ahead of its own has committed, and only then moves from \texttt{executed} to
+\texttt{prepared} and votes YES. This wait is where the chain order becomes the commit order: a
+transaction can only vote, and so only commit, after every transaction it conflicts with ahead of
+it on any key has committed. If the transaction was doomed in the meantime, it votes NO instead.
+Once a transaction has voted YES it is final: no cascade and no deadlock prevention may abort it
+anymore, since the coordinator may already have decided to commit it.
 
-% P2: Commit: CAS prepared -> committing, apply the write buffer to the store, then leave
-%     every chain (so a successor's prepare only passes after the writes are applied).
+On commit, the transaction first moves to \texttt{committing}, then applies its write buffer to
+the store, then leaves every chain, and only then becomes \texttt{committed}. The intermediate
+state serves two purposes. A late abort from the coordinator can no longer take the transaction,
+and a successor's prepare cannot pass before the writes have reached the store, since the
+transaction leaves the chains only after applying them.
 
-% P3: Abort and the cascade (Algorithm abort): before leaving the chain, mark must_abort every
-%     transaction that read the aborting writer's value (cascade before splice); stop at a blind
-%     writer; skip holders still blocked in lock() (granted flag); nothing to cascade if the
-%     aborting transaction never reached executed. Dependents that already executed are aborted
-%     right away, transitively.
+When a transaction aborts (\cref{alg:abort}), every transaction that read its writes must abort
+too. For each key it wrote, the aborting transaction walks the chain behind its node and marks the
+holders \texttt{must\_abort}, before leaving the chain. Marking before leaving is essential: once
+the node is gone, a dependent could get past it and vote YES on a write that no longer exists. The
+walk stops at the next blind writer, which read nothing and whose own successors read the blind
+write rather than the aborted one. It also skips the holders that are still waiting for their lock,
+which have read nothing yet (the \texttt{granted} set), and there is nothing to cascade at all if
+the aborting transaction never reached \texttt{executed}, since no successor can have read its
+writes. A marked transaction that is still running aborts at its next request. A marked
+transaction that has already executed has no request left, so the aborting transaction aborts it
+right away, which cascades in turn. The marking never reaches a prepared transaction: a prepared
+transaction only voted once everything ahead of it had committed, so it depends on no transaction
+that can still abort.
 
 \begin{algorithm}[ht]
   \caption{Prepare (simplified).}
@@ -200,41 +265,67 @@
 \section{Deadlock Prevention}
 \label{sec:deadlocks}
 
-% P1: Every transaction has an age taken from its global transaction id, the same on every shim;
-%     a retry is a new global transaction, hence younger.
+Locking can deadlock: a transaction may wait for a lock held by a transaction that waits for one of
+its own locks, on the same shim or across shims. The shim prevents such cycles rather than detecting
+them, using the \emph{age} of each transaction. The age is taken from the identifier of the global
+transaction, which the coordinator assigns in increasing order, so every shim agrees on which of
+two transactions is older. A retry is a new global transaction, and therefore younger.
 
-% P2: Execution phase, wound-wait: an older transaction that would wait for younger ones still
-%     running (started) marks them must_abort and aborts them instead; a younger one waits for
-%     an older one. Safe because a running victim voted nothing and nobody read its writes.
+During execution, the shim follows \emph{wound-wait}. A transaction that would wait in
+\cref{alg:lock} for younger transactions that are still running does not wait: it marks them
+\texttt{must\_abort} and aborts them, and then waits for their nodes to leave the chain. A younger
+transaction simply waits for an older one. Every wait between running transactions thus goes from a
+younger to an older one, and no cycle can form. Aborting a running victim is always safe: it has
+not voted, and since it has not executed, no transaction has read its writes, so its abort cascades
+to nobody. A transaction only wounds when doing so unblocks it: if an older transaction also holds
+the node ahead, it waits for that one first.
 
-% P3: Prepare phase, wait-die: the transactions prepare waits for are executed or prepared, so
-%     they cannot be preempted: aborting a prepared one breaks 2PC atomicity (it voted YES),
-%     aborting an executed one cascades. With speculation two shims can order the same two
-%     transactions oppositely, and each prepare then waits for the other's vote: a cycle no
-%     single shim sees. So prepare votes NO instead of waiting for a younger, undecided one;
-%     global ages make every shim decide the same way.
+The waits of prepare cannot work this way. The transactions that a prepare waits for have already
+executed, or even prepared, so they cannot be preempted: aborting a prepared transaction breaks 2PC
+atomicity, since it has voted YES, and aborting an executed one cascades to every transaction that
+read its writes. Yet prepare can deadlock across shims. With speculation, two shims can order the
+same two transactions in opposite directions, if both run at the same time on both shims. Each
+transaction's prepare then waits on one shim for the other's commit, which waits for the other's
+vote on the other shim: a cycle that no single shim sees. Prepare therefore follows
+\emph{wait-die}: instead of waiting for a younger transaction that has not committed yet, it votes
+NO and aborts. Since the ages are global, the waits of prepare also go only from younger to older
+transactions on every shim, and no cycle can form across shims either. A transaction ahead that is
+committing or already aborting is still waited for, since it resolves without waiting for anyone.
 
-% P4: lock_timeout only remains as a backstop.
+A timeout on the waits of the execution phase remains, but only as a safety net.
 
 \section{Limiting Speculation}
 \label{sec:limiting-speculation}
 
-% P1: The idea only (details and motivation in the Implementation chapter): a fanout cap F
-%     bounds how many transactions may depend on one uncommitted writer, and so how many one
-%     abort can doom. A refused grant waits as without speculation.
+Speculation pays off as long as the waiting it saves outweighs the work that cascading aborts
+destroy, which stops being the case under high contention. The shim therefore limits it with a
+\emph{fanout cap} $F$: at most $F$ transactions may depend on any single uncommitted writer. This
+bounds how many transactions one abort can doom. A grant that would exceed the cap is refused, and
+the transaction waits as it would without speculation, until the writer commits or loses
+dependents.
 
-% P2: F is tuned at run time from the shim's commit rate. F = 0 is the non-speculative shim,
-%     F = infinity full speculation: the adaptive shim moves between the two.
+The right cap depends on the workload, so the shim tunes $F$ at run time from its commit rate.
+$F = 0$ is the non-speculative shim and $F = \infty$ full speculation: the adaptive shim moves
+between the two, to follow whichever performs better. \Cref{sec:impl-fanout} describes how
+dependents are counted and how $F$ is tuned.
 
 \section{Correctness}
 \label{sec:correctness}
 
-% P1: CO: prepare waits until everything ahead on each chain committed, so commits follow the
-%     conflict order; with 2PC, global serializability follows (Raz).
+\paragraph{Commitment ordering.} A transaction votes YES only once every transaction ahead of it on
+each of its keys has committed (\cref{alg:prepare}), and chain order is conflict order. Commits
+therefore follow the conflict order on every shim, so each shim's history is CO, and with 2PC,
+global serializability follows~\cite{raz-co}.
 
-% P2: A YES vote is final: no cascade, wound or wait-die ever aborts a prepared transaction.
+\paragraph{A YES vote is final.} Neither cascades nor wound-wait ever abort a prepared transaction:
+cascades mark only started or executed transactions, and wound-wait only started ones. Wait-die only
+ever aborts the waiting transaction itself, before it votes. A transaction that voted YES can always
+commit, as 2PC requires.
 
-% P3: Cascade before splice: a dependent is marked before its writer leaves the chain, so it can
-%     never get past the writer's node and vote YES on a rolled-back write.
+\paragraph{Cascade before splice.} An aborting writer marks its dependents before its node leaves
+the chain. A dependent can only get past the node once it is gone, so it is already marked by then,
+and votes NO: no transaction votes YES on a write that was rolled back.
 
-% P4: No lost update: an upgrade never crosses a writer (and RMW vs RMW aborts one of the two).
+\paragraph{No lost update.} An upgrade never moves a transaction behind a writer, and of two
+transactions that both read and write a key, the later upgrader aborts. Every write is therefore
+based on the latest version of the key in conflict order.

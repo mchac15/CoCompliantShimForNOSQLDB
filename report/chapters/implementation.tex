@@ -1,21 +1,65 @@
-% Outline: one comment per paragraph (what it says). Replace each with prose.
-
 \section{Adaptive Fanout Cap}
 \label{sec:impl-fanout}
 
-% P1: The problem it solves: cascading aborts outgrow the waiting saved under high contention,
-%     and how much speculation pays off depends on the workload and the thread count, so no
-%     fixed cap fits every setting.
+Uncapped speculation grants every lock as soon as the transactions ahead have executed. This pays
+off at low contention, where aborts are rare and every grant saves a wait. As contention grows,
+however, more transactions depend on each uncommitted writer, so each abort dooms more of them,
+and the dependents of a doomed transaction are doomed in turn. Beyond some point the work lost to
+cascades exceeds the waiting saved, and the speculative shim falls behind the non-speculative one.
+Where that point lies depends on the workload and on the number of concurrent transactions, so no
+fixed amount of speculation suits every setting. The adaptive fanout cap addresses this in two
+parts: a cap on the number of dependents of each writer, which bounds how far a single abort can
+cascade, and a controller that adjusts the cap at run time.
 
-% P2: Counting dependents: the writers whose abort would doom a grant (the undecided writers
-%     ahead, back to the first blind write); each writer counts its running dependents, a
-%     dependent counts once however many keys link them; released when the dependent resolves.
+\paragraph{Counting dependents.} When a lock could be granted (the node ahead is ready), the shim
+determines the writers whose abort would doom the grantee on that key: the holders of the
+EXCLUSIVE nodes ahead of its own that have not yet committed, back to the first blind write, since
+a blind write depends on no earlier value. These are exactly the transactions whose cascade would
+reach the grantee (\cref{sec:termination}). A blind write itself depends on nobody, so it is never
+limited. Each writer counts its running dependents, and a transaction that depends on the same
+writer through several keys counts only once. The grant is admitted only if none of these writers
+has reached its cap, in which case the grantee is added to the dependents of all of them at once;
+otherwise it is refused and the transaction keeps waiting. A dependent stops counting when it
+commits or aborts, and a writer stops limiting anyone once it is committing, since it can no longer
+abort. Both events wake up the refused transactions.
 
-% P3: Fractional cap: each writer draws its cap once, floor(F) or floor(F) + 1, F on average.
+\paragraph{A fractional cap.} The cap $F$ is a real number rather than an integer, so that the
+controller can adjust it in fine steps. Each writer draws its own integer cap once, the first time
+a transaction asks to depend on it: $\lfloor F \rfloor$, plus one with probability
+$F - \lfloor F \rfloor$, which gives $F$ dependents per writer on average. The cap is drawn once and
+then fixed, since a refused transaction re-checks it on every wake-up and would otherwise eventually
+get through on a lucky draw.
 
-% P4: The deadlock guard: a refused grant that would wait for a younger transaction's commit is
-%     granted anyway, past the cap (that commit may itself wait in prepare on another shim).
+\paragraph{The deadlock guard.} A refused grant makes a transaction wait for a writer's commit,
+like the non-speculative shim. That writer may be younger, and its commit may itself wait, in
+prepare on another shim, for the refused transaction: a cross-shim cycle that only the timeout
+would break, stalling the shim meanwhile. To keep every wait for a commit going from a younger to an
+older transaction, as wait-die does for prepare (\cref{sec:deadlocks}), a refused grant that would
+wait for a younger transaction is granted anyway, past the cap. The transaction still counts as a
+dependent, so the counts stay exact.
 
-% P5: The controller: hill-climb of F on the commit rate, compared with an anchor (the last F that
-%     made a clear difference), since one step changes the rate by less than the noise; big step
-%     after a gain, back to the anchor after a drop, small steps while flat.
+\paragraph{The controller.} Each shim runs a controller in the background that adjusts $F$ by
+hill-climbing on the shim's commit rate. A single step changes the commit rate by only a few
+percent, which is within the noise of one measurement period, so comparing each period with the
+previous one would see most steps as having no effect. The controller therefore compares each
+period with an \emph{anchor}: the last value of $F$ that made a clear difference, together with the
+commit rate measured there. Small effects of successive steps add up until they become visible
+against the anchor. At the end of every period:
+\begin{itemize}[leftmargin=*]
+  \item if the commit rate is clearly higher than the anchor's, this $F$ becomes the anchor and $F$
+        takes a big step further in the same direction;
+  \item if it is clearly lower, $F$ returns to the anchor and the direction reverses;
+  \item otherwise $F$ takes a small step in the same direction, and after a few such steps without a
+        clear effect, the current $F$ becomes the anchor and the direction reverses, since $F$
+        matters little in this region.
+\end{itemize}
+A step multiplies or divides $F$ by a constant factor, and $F$ stays below a maximum. Below a
+minimum, $F$ drops to $0$, where no grant speculates except those forced by the deadlock guard, and
+a step up from $0$ goes back to the minimum. The first commits of each period are not counted, since
+the transactions in flight at the change still ran under the previous $F$.
+
+\paragraph{Parameters.} The evaluation uses the following settings: $F$ starts at 2 and ranges from
+0 (below 0.25) to 8; a change of the commit rate counts as clear above 2.5\%; a big step multiplies
+or divides $F$ by 1.4 and a small step by 1.2; the controller re-anchors after 4 small steps without
+a clear effect; and a period lasts 15\,s, the first 3\,s of which are not counted. Under load, $F$
+settles within about 100 to 150\,s.
