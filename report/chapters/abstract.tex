@@ -2,12 +2,13 @@ Many NoSQL stores lack multi-key transactions, so distributed transactions spann
 are commonly executed through a shim that runs each branch under strict two-phase locking (S2PL)
 and commits it with two-phase commit (2PC). Under 2PC, however, a branch's writes are final as soon
 as it finishes executing, while S2PL holds its locks through the prepare phase, the coordinator's
-round trips and the commit, so conflicting transactions wait for values that will no longer change.
-We present a speculative shim that lets a waiting transaction read these final but uncommitted
-values instead. It enforces commitment ordering, which preserves global serializability across
-shims without any global concurrency control. The cost is cascading aborts: when a transaction
-aborts, every transaction that speculated on it aborts too, and under high contention this cost
-outgrows the waiting saved. To combine the strengths of both approaches, an adaptive variant caps
+round trips and the commit, so conflicting transactions wait on state that will no longer change.
+We present a speculative shim that grants a waiting transaction its lock as soon as the
+transactions ahead of it have finished executing: it then reads their final but uncommitted writes
+and buffers its own behind them. It enforces commitment ordering, which preserves global
+serializability across shims without any global concurrency control. The cost is cascading aborts:
+when a transaction aborts, every transaction that read its uncommitted writes aborts too, and under
+high contention this cost outgrows the waiting saved. To combine the strengths of both approaches, an adaptive variant caps
 how many transactions may speculate on a single uncommitted writer and tunes this cap at run time
 from the shim's commit rate, moving between full speculation and the non-speculative shim. On a
 micro-benchmark, speculation reaches a 10--100\% higher peak throughput than the non-speculative

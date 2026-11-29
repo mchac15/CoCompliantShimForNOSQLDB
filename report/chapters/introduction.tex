@@ -25,16 +25,18 @@ has to be prepared, vote, wait for the votes of the other subtransactions of its
 transaction, and receive the coordinator's decision before it can commit. Its writes are already
 final when its execution ends: nothing after that point changes them. Yet S2PL keeps its locks for
 this whole window, which spans the prepare round trip, the slowest subtransaction of the global
-transaction and the decision round trip. Every conflicting transaction waits through the window for
-values that will no longer change, and under skewed access long queues form behind the hot keys.
+transaction and the decision round trip. Every conflicting transaction, reader or writer, waits through
+the window although the state it waits on will no longer change, and under skewed access long queues form behind the hot keys.
 
-The shim can instead \emph{speculate}: let a waiting transaction read the final but uncommitted
-values of the transactions ahead of it as soon as they have finished executing, rather than once
-they have committed. CO still holds, since a transaction may only commit after every conflicting
-transaction ahead of it has resolved. Speculation is not free, however. A transaction that
-speculated on another one depends on it: if the latter aborts, the former must abort too, and so
-must every transaction that speculated on it in turn. These \emph{cascading aborts} grow with the
-amount of speculation, and beyond some level of contention the work they destroy exceeds the
+The shim can instead \emph{speculate}: grant a waiting transaction its lock as soon as the
+transactions ahead of it have finished executing, rather than once they have committed. The
+transaction then runs on top of their final but uncommitted state: it reads their buffered writes,
+and buffers its own writes behind them, to be applied to the store only when it commits. CO still
+holds, since a transaction may only commit after every conflicting transaction ahead of it has
+resolved, so the buffered writes reach the store in conflict order. Speculation is not free,
+however. A transaction that read an uncommitted write depends on its writer: if the writer aborts,
+the reader must abort too, and so must every transaction that read from the reader in turn. These
+\emph{cascading aborts} grow with the amount of speculation, and beyond some level of contention the work they destroy exceeds the
 waiting saved, so that speculation falls behind the non-speculative shim. This raises the central
 question of this project: \emph{is speculation worth it for CO-compliant multi-database
 transactions over NoSQL stores, and can a shim speculate only as much as it pays off, to get the
