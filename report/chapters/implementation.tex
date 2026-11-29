@@ -1,0 +1,21 @@
+% Outline: one comment per paragraph (what it says). Replace each with prose.
+
+\section{Adaptive Fanout Cap}
+\label{sec:impl-fanout}
+
+% P1: The problem it solves: cascading aborts outgrow the waiting saved under high contention,
+%     and how much speculation pays off depends on the workload and the thread count, so no
+%     fixed cap fits every setting.
+
+% P2: Counting dependents: the writers whose abort would doom a grant (the undecided writers
+%     ahead, back to the first blind write); each writer counts its running dependents, a
+%     dependent counts once however many keys link them; released when the dependent resolves.
+
+% P3: Fractional cap: each writer draws its cap once, floor(F) or floor(F) + 1, F on average.
+
+% P4: The deadlock guard: a refused grant that would wait for a younger transaction's commit is
+%     granted anyway, past the cap (that commit may itself wait in prepare on another shim).
+
+% P5: The controller: hill-climb of F on the commit rate, compared with an anchor (the last F that
+%     made a clear difference), since one step changes the rate by less than the noise; big step
+%     after a gain, back to the anchor after a drop, small steps while flat.

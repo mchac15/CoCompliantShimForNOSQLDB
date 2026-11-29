@@ -1,0 +1,240 @@
+% Outline: one comment per paragraph (what it says). Replace each with prose.
+
+\section{Overview}
+\label{sec:design-overview}
+
+% P1: One shim per data source (node + database). It sits between the 2PC participants and the
+%     NoSQL store, runs every subtransaction that touches the store, and is the only path to it.
+%     The store is a black box: read(k) and a blind write(k, v).
+
+% P2: The interface (Table): the client side sends start, get/put (and get_for_update), end;
+%     the coordinator sends prepare, commit, abort. The shim never runs client code.
+
+\begin{table}[ht]
+  \centering
+  \begin{tabular}{@{}lll@{}}
+    \toprule
+    Request & Sent by & Effect \\
+    \midrule
+    \texttt{start(txn)}            & client      & registers the transaction (\texttt{started}) \\
+    \texttt{get(txn, k)}           & client      & SHARED lock on $k$, returns its value \\
+    \texttt{get\_for\_update(txn, k)} & client   & EXCLUSIVE lock on $k$, returns its value \\
+    \texttt{put(txn, k, v)}        & client      & EXCLUSIVE lock on $k$, buffers $v$ \\
+    \texttt{end(txn)}              & client      & last operation sent (\texttt{executed}) \\
+    \texttt{prepare(txn)}          & coordinator & votes YES or NO \\
+    \texttt{commit(txn)}           & coordinator & applies the writes, releases the locks \\
+    \texttt{abort(txn)}            & coordinator & discards the writes, releases the locks \\
+    \bottomrule
+  \end{tabular}
+  \caption{The interface of the shim.}
+  \label{tab:interface}
+\end{table}
+
+% P3: The lifecycle of a subtransaction (Figure: state machine):
+%     started -> executed -> prepared -> committing -> committed, and must_abort / aborted.
+%     executed = its writes are final (the speculation point); committing = decided.
+% \begin{figure}[ht] ... state machine ... \label{fig:lifecycle} \end{figure}
+
+% P4: Assumptions: no crashes (no logging), the coordinator sends the requests of one
+%     subtransaction one at a time, prepare/commit/abort may come at any time.
+
+\section{Data Structures}
+\label{sec:data-structures}
+
+% P1: locks_map: a hash map from (table, key) to a chain. A chain is a doubly linked list of
+%     lock nodes in arrival order, and that order is the required commit order: this is how
+%     the shim enforces CO (Figure: one chain).
+% \begin{figure}[ht] ... example chain: S{T1,T2} -> X{T3} -> S{T4} ... \label{fig:chain} \end{figure}
+
+% P2: Lock nodes: SHARED nodes hold several readers (consecutive readers join the same node),
+%     EXCLUSIVE nodes one writer. Flags: upgraded (the holder read the key before writing it,
+%     Section upgrades) and granted (the holders past the wait, Section cascades).
+
+% P3: The transaction record: status, locks held (key -> node), age (from the global
+%     transaction id), write buffer, read buffer.
+
+% P4: Why a write buffer: nothing reaches the store before commit, so an abort has nothing to
+%     undo and the store never holds uncommitted data; and it is what lets a transaction
+%     speculate on writes, not only reads (its writes are buffered behind those ahead).
+
+% P5: Why a read buffer: a repeated read returns the same value without walking the chain or
+%     reading the store again.
+
+\section{Lock Acquisition and Speculation}
+\label{sec:lock-acquisition}
+
+% P1: Acquiring a lock (Algorithm lock): join the last node (SHARED behind SHARED) or append a
+%     new one, then wait until every holder of the node ahead reached the speculation point.
+
+% P2: Speculative vs non-speculative: the only difference is the set READY the wait checks:
+%     {executed, prepared, committing, committed} vs {committed}. Same code otherwise, which is
+%     why the evaluation isolates the effect of speculation.
+
+% P3: Reads: own write buffer, then read buffer, then the write buffer of the nearest
+%     uncommitted writer ahead in the chain (final, since it is executed), then the store
+%     (a committed writer applied its buffer before leaving the chain).
+
+% P4: Writes: buffered in the transaction's write buffer, applied at commit.
+
+\begin{algorithm}[ht]
+  \caption{Lock acquisition (simplified).}
+  \label{alg:lock}
+  \begin{algorithmic}[1]
+    \Procedure{Lock}{$k$, $mode$, $T$}
+      \State \textbf{atomically:}
+      \State \quad \textbf{if} $T.status \neq \text{started}$ \textbf{then return} ABORT
+      \State \quad $chain \gets locks\_map[k]$ \Comment{created if absent}
+      \State \quad \textbf{if} $mode = \text{SHARED}$ \textbf{and} $chain.tail.mode = \text{SHARED}$
+             \textbf{then} $node \gets chain.tail$; add $T$ to $node.holders$
+      \State \quad \textbf{else} $node \gets$ new node $\{mode, \{T\}\}$; append $node$ to $chain$
+      \Loop
+        \If{$T.status \in \{\text{aborted}, \text{must\_abort}\}$}
+          \State \Return ABORT
+        \EndIf
+        \State $pred \gets node.predecessor$ \Comment{re-read: nodes ahead leave the chain}
+        \If{$pred = \bot$ \textbf{or} $\forall t \in pred.holders: t.status \in \text{READY}$}
+          \If{the fanout cap admits $T$} \Comment{\cref{sec:limiting-speculation}}
+            \State add $T$ to $node.granted$
+            \State \Return GRANTED
+          \EndIf
+        \Else
+          \State deadlock prevention \Comment{wound-wait, \cref{sec:deadlocks}}
+        \EndIf
+        \State wait until chain $k$ changes
+      \EndLoop
+    \EndProcedure
+  \end{algorithmic}
+\end{algorithm}
+
+\section{Lock Upgrades and Get-for-Update}
+\label{sec:upgrades}
+
+% P1: The problem: a reader that later writes the key must move to an EXCLUSIVE node. Invariant:
+%     it may cross readers but never a writer, otherwise its read is stale when its write takes
+%     effect (lost update).
+
+% P2: The cases: (1) sole holder of its node, nothing but a blind writer behind: flip in place;
+%     (2) otherwise a new EXCLUSIVE node right behind the readers queued after it, (3a) in front
+%     of a blind writer, which then also waits for it; (3b) if the writer behind upgraded too
+%     (read-modify-write vs read-modify-write), the later upgrader aborts. This is what the
+%     upgraded flag is for (Figure: the cases).
+
+% P3: Get-for-update: the transaction says up front that it will write the key, takes the
+%     EXCLUSIVE lock directly (node marked upgraded), and so needs no upgrade: two
+%     read-modify-writes queue instead of one aborting in case 3b.
+
+\section{Prepare, Commit and Cascading Aborts}
+\label{sec:termination}
+
+% P1: Prepare (Algorithm prepare): for each key, wait until every holder of the node ahead
+%     committed, then CAS executed -> prepared and vote YES. This is where chain order becomes
+%     commit order, i.e. CO. A prepared transaction is final: nothing may abort it anymore.
+
+% P2: Commit: CAS prepared -> committing, apply the write buffer to the store, then leave
+%     every chain (so a successor's prepare only passes after the writes are applied).
+
+% P3: Abort and the cascade (Algorithm abort): before leaving the chain, mark must_abort every
+%     transaction that read the aborting writer's value (cascade before splice); stop at a blind
+%     writer; skip holders still blocked in lock() (granted flag); nothing to cascade if the
+%     aborting transaction never reached executed. Dependents that already executed are aborted
+%     right away, transitively.
+
+\begin{algorithm}[ht]
+  \caption{Prepare (simplified).}
+  \label{alg:prepare}
+  \begin{algorithmic}[1]
+    \Procedure{Prepare}{$T$}
+      \If{$T.status \neq \text{executed}$}
+        \State \Call{Abort}{$T$}; \Return NO
+      \EndIf
+      \ForAll{$node$ locked by $T$}
+        \Loop
+          \State $pred \gets node.predecessor$
+          \If{$T.status \in \{\text{aborted}, \text{must\_abort}\}$}
+            \State \Call{Abort}{$T$}; \Return NO
+          \EndIf
+          \If{$pred = \bot$ \textbf{or} $\forall t \in pred.holders: t.status = \text{committed}$}
+            \State \textbf{break}
+          \EndIf
+          \If{a holder of $pred$ is younger than $T$ and undecided}
+            \State \Call{Abort}{$T$}; \Return NO \Comment{wait-die, \cref{sec:deadlocks}}
+          \EndIf
+          \State wait until $node$'s chain changes
+        \EndLoop
+      \EndFor
+      \State $T.status \gets \text{prepared}$ \Comment{atomically, from executed}
+      \State \Return YES
+    \EndProcedure
+  \end{algorithmic}
+\end{algorithm}
+
+\begin{algorithm}[ht]
+  \caption{Abort and cascading aborts (simplified).}
+  \label{alg:abort}
+  \begin{algorithmic}[1]
+    \Procedure{Abort}{$T$}
+      \State $T.status \gets \text{aborted}$ \Comment{atomically; unless already aborted or committing}
+      \State $doomed \gets \emptyset$
+      \ForAll{$(k, node)$ locked by $T$}
+        \If{$node.mode = \text{EXCLUSIVE}$ \textbf{and} $T$ reached executed}
+          \For{$s \gets node.next$; $s \neq \bot$; $s \gets s.next$}
+            \If{$s$ is a blind write}
+              \State \textbf{break} \Comment{it read nothing of $T$'s}
+            \EndIf
+            \ForAll{$t \in s.granted$}
+              \State mark $t$ $\text{must\_abort}$ \Comment{never a prepared $t$}
+              \State \textbf{if} $t$ was executed \textbf{then} add $t$ to $doomed$
+            \EndFor
+          \EndFor
+        \EndIf
+        \State remove $T$ from $node$; unlink $node$ if empty \Comment{cascade before splice}
+      \EndFor
+      \State discard $T.write\_buffer$
+      \ForAll{$t \in doomed$}
+        \State \Call{Abort}{$t$} \Comment{transitively}
+      \EndFor
+    \EndProcedure
+  \end{algorithmic}
+\end{algorithm}
+
+\section{Deadlock Prevention}
+\label{sec:deadlocks}
+
+% P1: Every transaction has an age taken from its global transaction id, the same on every shim;
+%     a retry is a new global transaction, hence younger.
+
+% P2: Execution phase, wound-wait: an older transaction that would wait for younger ones still
+%     running (started) marks them must_abort and aborts them instead; a younger one waits for
+%     an older one. Safe because a running victim voted nothing and nobody read its writes.
+
+% P3: Prepare phase, wait-die: the transactions prepare waits for are executed or prepared, so
+%     they cannot be preempted: aborting a prepared one breaks 2PC atomicity (it voted YES),
+%     aborting an executed one cascades. With speculation two shims can order the same two
+%     transactions oppositely, and each prepare then waits for the other's vote: a cycle no
+%     single shim sees. So prepare votes NO instead of waiting for a younger, undecided one;
+%     global ages make every shim decide the same way.
+
+% P4: lock_timeout only remains as a backstop.
+
+\section{Limiting Speculation}
+\label{sec:limiting-speculation}
+
+% P1: The idea only (details and motivation in the Implementation chapter): a fanout cap F
+%     bounds how many transactions may depend on one uncommitted writer, and so how many one
+%     abort can doom. A refused grant waits as without speculation.
+
+% P2: F is tuned at run time from the shim's commit rate. F = 0 is the non-speculative shim,
+%     F = infinity full speculation: the adaptive shim moves between the two.
+
+\section{Correctness}
+\label{sec:correctness}
+
+% P1: CO: prepare waits until everything ahead on each chain committed, so commits follow the
+%     conflict order; with 2PC, global serializability follows (Raz).
+
+% P2: A YES vote is final: no cascade, wound or wait-die ever aborts a prepared transaction.
+
+% P3: Cascade before splice: a dependent is marked before its writer leaves the chain, so it can
+%     never get past the writer's node and vote YES on a rolled-back write.
+
+% P4: No lost update: an upgrade never crosses a writer (and RMW vs RMW aborts one of the two).
