@@ -1,44 +1,52 @@
 \section{Motivation}
 \label{sec:motivation}
 
-Many NoSQL stores offer fast single-key operations but no transactions spanning several keys, let
-alone several stores. Applications that need to update data atomically across such stores rely on
-an external coordinator running two-phase commit (2PC), and on a \emph{shim} in front of each data
-source that isolates the branches executing there. The natural choice for this shim is strict
-two-phase locking (S2PL): a branch locks every key it accesses and releases its locks only once
-it has committed.
+Distributed, service-oriented applications increasingly run workflows that span several database
+systems, each owned by a different service. Such multi-database transactions must be atomic and,
+to protect the application's invariants, globally serializable: a withdrawal that checks balances
+held by two services, for instance, must not interleave with a concurrent withdrawal differently
+at each service~\cite{sonata}. Sonata~\cite{sonata} provides this for relational databases. Built
+on the Apache Seata distributed transaction middleware~\cite{seata}, it commits multi-database
+transactions with two-phase commit (2PC) and guarantees global serializability through
+\emph{commitment ordering} (CO)~\cite{raz-co}: if every database commits its subtransactions in
+the order of their conflicts, the global history is serializable, with no concurrency control
+shared between the databases beyond the messages of 2PC. Sonata obtains CO by reusing each
+database's own concurrency control, with a small coordination step at prepare time.
 
-Under 2PC, however, the lifetime of a branch does not end with its execution. Once it has sent its
-last operation, it still has to be prepared, vote, wait for the votes of the other branches of its
-global transaction, and receive the coordinator's decision before it can commit. Its writes are
-already final when its execution ends: nothing after that point can change them. Yet S2PL keeps its
-locks for the whole window, which spans the prepare round trip, the slowest branch of the global
-transaction and the decision round trip. Every conflicting transaction waits through this window
-for values that will no longer change, and under skewed access long queues form behind the hot
-keys, so throughput is bounded by commit latency rather than by execution.
+NoSQL stores cannot take part in this scheme as they are. Most of them offer no transactions across
+several keys, and those that do are not CO-compliant, so a multi-database transaction that touches
+them is no longer guaranteed to be globally serializable. A NoSQL store therefore needs a
+\emph{shim} in front of it that provides CO-compliant concurrency control itself. This project
+builds such a shim and asks whether, once the shim owns concurrency control, it can do better than
+the conventional choice of strict two-phase locking (S2PL).
+
+The opportunity lies in 2PC itself. Once a subtransaction has sent its last operation, it still
+has to be prepared, vote, wait for the votes of the other subtransactions of its global
+transaction, and receive the coordinator's decision before it can commit. Its writes are already
+final when its execution ends: nothing after that point changes them. Yet S2PL keeps its locks for
+this whole window, which spans the prepare round trip, the slowest subtransaction of the global
+transaction and the decision round trip. Every conflicting transaction waits through the window for
+values that will no longer change, and under skewed access long queues form behind the hot keys.
 
 The shim can instead \emph{speculate}: let a waiting transaction read the final but uncommitted
 values of the transactions ahead of it as soon as they have finished executing, rather than once
-they have committed. Correctness is preserved by \emph{commitment ordering} (CO): a transaction may
-only commit after every conflicting transaction ahead of it has resolved, so commits follow the
-conflict order. Since the local history of every shim is CO, the global history is serializable,
-without any global concurrency control beyond 2PC itself.
-
-Speculation is not free. A transaction that speculated on another one depends on it: if the latter
-aborts, the former must abort too, and so must every transaction that speculated on it in turn.
-These \emph{cascading aborts} grow with the amount of speculation. The more transactions read on top
-of uncommitted ones, the longer the chains of dependents and the more work a single abort destroys.
-Beyond some contention level, the work lost to cascades exceeds the waiting saved, and speculation
-falls behind the non-speculative shim. This raises the question this project addresses:
-\emph{can a shim speculate only as much as it pays off, and so get the best of both worlds?}
+they have committed. CO still holds, since a transaction may only commit after every conflicting
+transaction ahead of it has resolved. Speculation is not free, however. A transaction that
+speculated on another one depends on it: if the latter aborts, the former must abort too, and so
+must every transaction that speculated on it in turn. These \emph{cascading aborts} grow with the
+amount of speculation, and beyond some level of contention the work they destroy exceeds the
+waiting saved, so that speculation falls behind the non-speculative shim. This raises the central
+question of this project: \emph{is speculation worth it for CO-compliant multi-database
+transactions over NoSQL stores, and can a shim speculate only as much as it pays off, to get the
+best of both worlds?}
 
 \section{Contributions}
 \label{sec:contributions}
 
 \begin{itemize}[leftmargin=*]
-  \item A speculative, CO-compliant shim for NoSQL stores that participates in 2PC as a resource
-        manager, together with a non-speculative S2PL variant built from the same code, so that
-        the two differ only in when a lock is granted.
+  \item A speculative, CO-compliant shim for NoSQL stores, integrated into Seata as an XA data
+        source, the same way relational databases are, together with a non-speculative S2PL
+        variant built from the same code, so that the two differ only in when a lock is granted.
   \item A cap on speculation, the number of transactions that may speculate on a single
         uncommitted writer, and an adaptive controller that tunes it at run time from the shim's
         commit rate, moving between full speculation and none.
@@ -49,10 +57,32 @@ falls behind the non-speculative shim. This raises the question this project add
 \section{Outline}
 \label{sec:outline}
 
-\Cref{ch:design} presents the design of the speculative shim and of the adaptive cap.
-\Cref{ch:implementation} describes their implementation. \Cref{ch:evaluation} compares the
-speculative, non-speculative and adaptive shims, and \cref{ch:conclusion} concludes and discusses
-future work.
+\Cref{sec:related-work} reviews related work. \Cref{ch:design} presents the design of the
+speculative shim and of the adaptive cap, and \cref{ch:implementation} describes their
+implementation. \Cref{ch:evaluation} compares the speculative, non-speculative and adaptive shims,
+and \cref{ch:conclusion} concludes and discusses future work.
 
 \section{Related Work}
 \label{sec:related-work}
+
+\paragraph{Commitment ordering.}
+Raz~\cite{raz-co} introduced commitment ordering: a history is CO if the commit order of
+any two conflicting transactions matches the order of their conflicting operations. CO allows
+global serializability across multiple autonomous resource managers, each using any concurrency
+control mechanism, while sharing no concurrency control information beyond the messages of an
+atomic commitment protocol such as 2PC. CO is a necessary condition for global serializability
+under such autonomy, and it generalizes strong strict two-phase locking, which releases a
+transaction's locks only once it has ended. This project relies on the same principle: each shim
+produces CO histories locally, and global serializability follows across shims coordinated by 2PC.
+
+\paragraph{Sonata.}
+Sonata~\cite{sonata} is a multi-database transaction system built on Apache Seata~\cite{seata}
+that provides global serializability through CO and atomicity and durability through 2PC. Rather
+than treating databases as black-box storage, it reuses their existing concurrency control without
+exposing or modifying their internals, and adds non-blocking coordination only at prepare time,
+through application-level shim layers. Applications thus adopt it without changing their queries
+or their database systems, and on TPC-C it incurs 7.1\% coordination overhead on average. This
+project targets the stores Sonata's approach cannot reach: NoSQL stores whose native concurrency
+control is not CO-compliant. Its shim therefore implements concurrency control itself, which is
+precisely what makes speculation possible: a shim that delegates concurrency control to the
+database cannot decide when a lock is granted.

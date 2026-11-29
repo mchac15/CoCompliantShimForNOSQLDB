@@ -28,11 +28,6 @@
 
 \definecolor{epflred}{HTML}{E8332A}
 
-% Keep the document compiling while references.bib is still empty
-\makeatletter
-\let\@noitemerr\relax
-\makeatother
-
 % Chapter headings: "Chapter N" (19pt bold) above the title (22.5pt bold)
 \titleformat{\chapter}[display]
   {\normalfont\bfseries}
@@ -92,7 +87,6 @@
 \clearpage
 \phantomsection
 \addcontentsline{toc}{chapter}{Bibliography}
-\nocite{*}
 \bibliographystyle{plain}
 \bibliography{references}
 
