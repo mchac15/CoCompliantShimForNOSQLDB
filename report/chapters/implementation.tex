@@ -29,15 +29,24 @@ exploits. The evaluation emulates it with a fixed delay on every message between
 shims, half before the request and half after the reply, and also runs without it, to show when
 speculation helps and when it does not.
 
-The prototype runs every component on a single machine. Each database is a MySQL server in a Docker
-container, which the shim uses as a plain key-value store: one table per table of the shim, with a
-key and a value column, read and written with single-row statements. Every statement runs on its
-own in autocommit mode, since the shim, not the database, performs the concurrency control. There is
-no added delay between a shim and its database, and the database runs with fsync disabled, so
-commits do not wait for the disk. Since crash recovery is out of scope, the
-shim keeps all its state in memory and logs nothing. A deployment with durable storage, on separate
-machines, would add latency to both the commit and the accesses to the store, which could change the
-results, in either direction; it is left as future work.
+The shim accesses its database only through a minimal key-value interface of two operations,
+reading a key and blindly writing a key, which is all the design assumes of the store
+(\cref{sec:design-overview}). Any database that offers these two operations can therefore sit behind
+a shim, and a new one only requires implementing them. The implementation provides an in-memory
+store and a backend for MySQL and PostgreSQL, which uses a database as a plain key-value table and
+runs every statement on its own in autocommit mode, since the shim, not the database, performs the
+concurrency control. Supporting other systems, such as MongoDB, would only take another such
+backend.
+
+The evaluation, however, is scoped to a single machine. Every component runs locally, and each
+database is a MySQL server in a Docker container. The databases are real, and the shims read from
+and write to them during every run, but their cost hardly affects the results: there is no network
+delay between a shim and its database, and the databases run with fsync disabled, so commits do not
+wait for the disk. The measurements therefore reflect the concurrency control of the shims and the
+round trips between the application and the shims, which is the effect this project studies. Since
+crash recovery is out of scope, the shim also keeps all its own state in memory and logs nothing.
+Durable storage, databases on separate machines and other database systems are discussed as future
+work in \cref{ch:conclusion}.
 
 \section{Integration into Seata}
 \label{sec:seata}
