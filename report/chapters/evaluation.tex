@@ -1,3 +1,46 @@
+This chapter compares the three shims: the non-speculative shim, the speculative shim without any
+cap, and the adaptive shim. \Cref{sec:setup} describes the experimental setup and
+\cref{sec:fanout} the adaptive fanout cap that the adaptive shim adds. \Cref{sec:rtt} then shows how
+the round-trip time between the application and the shims decides when speculation pays off.
+
+\section{Experimental Setup}
+\label{sec:setup}
+
+All experiments run on a single machine.
+% TODO: the machine (CPU model, number of cores, memory).
+It hosts the Seata transaction coordinator, two shim nodes with one shim each, two MySQL~8.4
+servers in Docker with fsync disabled, one behind each shim, and the benchmark client
+(\cref{sec:architecture}).
+
+\paragraph{Workload.} Every global transaction has two branches, one on each shim. The branches run
+one after the other, but the second starts as soon as the first has sent its last operation, while
+the first one's end and prepare proceed in the background. Each branch reads 5 keys and writes 5
+keys of a table of 100{,}000 keys. Accesses are skewed: 95\% of them go to a hot range of 5\% of the
+keys, and within each range keys are drawn uniformly. Writes are read-modify-writes, and every read
+of a key that the branch writes later is a get-for-update (\cref{sec:upgrades}). The client adds no
+think time between operations. Instead, every message between the client and a shim, operations and
+2PC messages alike, pays an emulated network round trip, half before the request and half after its
+reply. The evaluation uses round-trip times of 2, 10 and 30\,ms.
+
+\paragraph{Clients.} The client runs a closed loop: each of its threads runs one global transaction
+at a time and, if it aborts, retries it as a new global transaction until it commits. The number of
+threads varies from 50 up to 1{,}200, 2{,}400 or 3{,}200, depending on the round-trip time.
+
+\paragraph{Shims.} All shims use wound-wait during execution and wait-die in prepare
+(\cref{sec:deadlocks}). Lock waits time out after 30\,s and the coordinator rolls back global
+transactions after 60\,s, but neither is reached in practice. The adaptive shim uses the parameters
+of \cref{sec:fanout}.
+
+\paragraph{Measurements.} The speculative and non-speculative shims run 10\,s of warm-up followed by
+30\,s of measurement. The adaptive shim runs 200\,s of warm-up and 120\,s of measurement, since its
+controller needs 100 to 150\,s to settle. Each configuration runs once. Throughput counts the global
+transactions committed per second during the measurement. Latency is the median time from a
+transaction's first attempt to its commit, retries included. Cascade aborts per commit count the
+branch attempts aborted by a cascade, per committed transaction. After every run, an audit sums the
+values in both databases and checks the result against the writes of the committed transactions;
+it passed in every run. Each shim is compared both at equal thread counts and at its \emph{peak},
+the highest throughput over all thread counts.
+
 \section{Adaptive Fanout Cap}
 \label{sec:fanout}
 
@@ -63,3 +106,187 @@ the transactions in flight at the change still ran under the previous $F$.
 or divides $F$ by 1.4 and a small step by 1.2; the controller re-anchors after 4 small steps without
 a clear effect; and a period lasts 15\,s, the first 3\,s of which are not counted. Under load, $F$
 settles within about 100 to 150\,s.
+
+\section{Impact of the Round-Trip Time}
+\label{sec:rtt}
+
+Speculation saves the time a transaction would spend waiting for its predecessors to commit after
+they have finished executing. Under 2PC, that time is made of round trips between the application
+and the shims: the end of the last branch, the prepare of every branch, the coordinator's decision
+and the commits. The round-trip time therefore sets how much speculation can save. This section
+compares the three shims at round-trip times of 2, 10 and 30\,ms.
+
+\subsection{Throughput and Latency}
+\label{sec:rtt-throughput}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{rtt-throughput}
+  \caption{Throughput of the three shims against the number of client threads, at round-trip times
+    of 2, 10 and 30\,ms (log scale for the threads).}
+  \label{fig:rtt-throughput}
+\end{figure}
+
+\begin{table}[t]
+  \centering
+  \begin{tabular}{@{}lrrrrrrrrr@{}}
+    \toprule
+    & \multicolumn{3}{c}{RTT 2\,ms} & \multicolumn{3}{c}{RTT 10\,ms} & \multicolumn{3}{c}{RTT 30\,ms} \\
+    \cmidrule(lr){2-4} \cmidrule(lr){5-7} \cmidrule(l){8-10}
+    Shim & txn/s & threads & ms & txn/s & threads & ms & txn/s & threads & ms \\
+    \midrule
+    Non-speculative & 977   & 150 & 132 & 494 & 1{,}600 & 2{,}614 & 183 & 2{,}400 & 9{,}817 \\
+    Speculative     & 1{,}017 & 200 & 173 & 594 & 400     & 503     & 219 & 800     & 2{,}642 \\
+    Adaptive        & 1{,}071 & 150 & 124 & 599 & 400     & 499     & 221 & 600     & 2{,}003 \\
+    \midrule
+    Gain, speculative & \multicolumn{3}{c}{$+4.2\%$} & \multicolumn{3}{c}{$+20.1\%$} & \multicolumn{3}{c}{$+19.7\%$} \\
+    Gain, adaptive    & \multicolumn{3}{c}{$+9.6\%$} & \multicolumn{3}{c}{$+21.2\%$} & \multicolumn{3}{c}{$+21.1\%$} \\
+    \bottomrule
+  \end{tabular}
+  \caption{Peak throughput of each shim, the number of threads at which it is reached, and the
+    median latency there. The gains compare each peak with the non-speculative shim's.}
+  \label{tab:rtt-peaks}
+\end{table}
+
+\Cref{fig:rtt-throughput} shows the throughput of the three shims, and \cref{tab:rtt-peaks} their
+peaks. At every round-trip time, speculation wins at low and moderate thread counts, and the
+non-speculative shim catches up and then wins as the thread count grows. How much speculation wins,
+and up to how many threads, depends on the round-trip time.
+
+At 2\,ms, the three shims peak at about 1{,}000 transactions per second, between 150 and 200
+threads. Speculation gains at most 15\% at equal thread counts (at 100 threads) and only 4\% at the
+peak. Beyond 200 threads, the speculative shim collapses: it falls 26\% below the non-speculative
+shim at 400 threads and 86\% below at 1{,}200.
+
+At 10 and 30\,ms, speculation pays off much more. At equal thread counts it gains up to 41\% at
+10\,ms and 42\% at 30\,ms, both at 400 threads, and its peak is 20\% higher than the
+non-speculative shim's at both round-trip times. Speculation also stays ahead up to more threads as
+the round-trip time grows: the speculative shim falls behind the non-speculative one between 200 and
+400 threads at 2\,ms, between 600 and 800 at 10\,ms, and between 1{,}200 and 2{,}400 at 30\,ms.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{rtt-latency}
+  \caption{Median transaction latency against throughput, one point per thread count (log scale
+    for the latency).}
+  \label{fig:rtt-latency}
+\end{figure}
+
+The difference in latency is larger still (\cref{fig:rtt-latency}). Up to their peaks, the
+speculative and adaptive shims reach every throughput with a lower latency than the non-speculative
+shim, except at 2\,ms, where the curves nearly coincide. Past its peak, however, the speculative
+shim's latency soars while its throughput falls, as aborts and retries pile up. The non-speculative
+shim only reaches its peak by running many more transactions
+at once, which then queue behind each other: at 10\,ms its peak needs 1{,}600 threads, against 400
+for the speculative shim, and comes with a median latency 5.2 times higher (2.6\,s against 0.5\,s).
+At 30\,ms the median latency at the peak is 3.7 times lower with the speculative shim and 4.9 times
+lower with the adaptive one.
+
+\subsection{Why the Round-Trip Time Matters}
+\label{sec:rtt-why}
+
+\begin{table}[t]
+  \centering
+  \begin{tabular}{@{}lrrrrrr@{}}
+    \toprule
+    & \multicolumn{2}{c}{RTT 2\,ms} & \multicolumn{2}{c}{RTT 10\,ms} & \multicolumn{2}{c}{RTT 30\,ms} \\
+    \cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(l){6-7}
+    Per committed branch (ms) & non-spec. & spec. & non-spec. & spec. & non-spec. & spec. \\
+    \midrule
+    Waiting for locks     & 56.4  & 1.9   & 106.2 & 12.8  & 185.7 & 25.4  \\
+    Waiting in prepare    & 0.0   & 27.3  & 0.0   & 19.2  & 0.0   & 31.9  \\
+    Lifetime on the shim  & 142.4 & 121.3 & 265.0 & 195.4 & 484.3 & 371.8 \\
+    \bottomrule
+  \end{tabular}
+  \caption{Where a committed branch spends its time on the shim, at 400 threads, as recorded by the
+    shims. The lifetime runs from the branch's start to its commit.}
+  \label{tab:rtt-budget}
+\end{table}
+
+Speculation overlaps two things that the non-speculative shim performs one after the other: the
+execution of a transaction, and the end of its predecessors' 2PC. Without speculation, a transaction
+that needs a key waits until the transaction holding it has committed, which includes that
+transaction's prepare, vote, decision and commit, all of them round trips. With speculation, it
+waits only until the holder has executed, and then executes while the holder goes through 2PC. It
+still waits for the holder's commit, but only in its own prepare, after its own execution, and by
+then most of that wait has already elapsed.
+
+\Cref{tab:rtt-budget} shows this trade in the time each committed branch spends on the shim, at 400
+threads. The non-speculative shim spends 56, 106 and 186\,ms per branch waiting for locks at 2, 10
+and 30\,ms. The speculative shim reduces this wait to 2, 13 and 25\,ms, and in exchange waits 27, 19
+and 32\,ms in prepare. The time saved grows with the round-trip time, from 27\,ms at 2\,ms to 74\,ms
+at 10\,ms and 128\,ms at 30\,ms per branch, because the window after execution consists of round
+trips. The more time locks are held after execution, the more there is to overlap. At 2\,ms the
+window is short, so the saving is small and the cost of cascading aborts outweighs it from 400
+threads on.
+
+The relative gain hardly changes between 10 and 30\,ms. Once the round trips dominate every phase of
+a transaction, the time saved and the length of a transaction both grow with the round-trip time, so
+their ratio stays about the same. The peaks reflect this too: from 10 to 30\,ms, the round-trip time
+triples and the peak of every shim drops by a factor of 2.7. These peaks are bounded by the hottest
+keys. On a hot key, transactions can only commit one after the other, each after its predecessor's
+2PC, so the commit rate of that key is bounded by the round-trip time, whatever the number of
+threads. More threads, or more speculation, then only add aborts. This is also why the speculative
+and adaptive shims perform alike at 30\,ms between 400 and 1{,}200 threads, within 4\% of each other
+at about 215 transactions per second, whatever cap the adaptive shim chooses.
+
+At 2\,ms, the peaks do not follow this bound: they are only 1.7 to 2.0 times higher than at 10\,ms,
+for a round trip 5 times shorter, and the non-speculative shim stays at about 950 transactions per second
+from 150 to 400 threads. The limit there is probably not the concurrency control but the machine
+itself, which runs the client threads, the coordinator, both shim nodes and both databases. We did
+not measure its CPU usage, so this remains a hypothesis.
+
+\subsection{Cascading Aborts and the Adaptive Cap}
+\label{sec:rtt-cascades}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{rtt-cascades}
+  \caption{Cascade aborts per committed transaction. The non-speculative shim never cascades.}
+  \label{fig:rtt-cascades}
+\end{figure}
+
+The speculative shim falls behind at high thread counts because of cascading aborts
+(\cref{fig:rtt-cascades}). Up to 200 threads they are rare, below 0.05 per commit. Beyond, they
+grow quickly: at 10\,ms, from 0.18 per commit at 400 threads to 1.9 at 1{,}200 and 9.6 at 2{,}400.
+At that point cascades make up 60\% of the speculative shim's aborts, and every one of them throws
+away a transaction that had already executed, whose retry adds to the contention. The
+non-speculative shim never cascades. It does abort more transactions as contention grows, mostly
+through wound-wait, but these transactions have not executed yet, so less work is lost.
+
+The adaptive shim keeps the cascades down. At 10\,ms it never exceeds 0.4 cascade aborts per commit,
+and from 1{,}200 threads on it stays below 0.2. At 1{,}200 threads its throughput is 6\% above the
+non-speculative shim's and 83\% above the speculative one's. At 30\,ms the adaptive shim is at least
+as fast as the non-speculative shim at every thread count, 8\% faster at 3{,}200 threads, where the
+speculative shim is 39\% slower. At low thread counts, where cascades are rare, the cap seldom binds,
+and the adaptive and speculative shims perform alike.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{adaptive-over-time}
+  \caption{The adaptive shim over a run at 1{,}200 threads, at 10\,ms (left) and 2\,ms (right).
+    Top: throughput (15\,s moving average), with the measured throughput of the other two shims as
+    references. Bottom: the fanout cap $F$ of each shim node. Shaded: the measurement window.}
+  \label{fig:adaptive-over-time}
+\end{figure}
+
+\Cref{fig:adaptive-over-time} shows how the adaptive shim gets there. At 10\,ms and 1{,}200
+threads (left), the controller lowers $F$ step by step, from 2 to nearly 0 within about 150\,s, and
+the throughput rises from the speculative shim's level to above the non-speculative shim's. The cap
+does not turn the adaptive shim into the non-speculative one, however, even at $F = 0$: grants with
+no undecided writer ahead, and grants forced by the deadlock guard, still speculate. Their prepares
+sometimes have to vote NO under wait-die, which accounts for 6 to 8\% of the adaptive shim's aborts
+at 10\,ms and 1{,}200 threads and more, and never happens without speculation. At 1{,}600 and 2{,}400
+threads the adaptive shim thus remains 10 to 18\% below the non-speculative shim, although it is 3.1
+and 5.4 times faster than the speculative one.
+
+The controller can also fail. At 2\,ms and 1{,}200 threads (right), $F$ never drops below 1 and
+oscillates between about 1 and 5, and the adaptive shim reaches 220 transactions per second, against
+750 for the non-speculative shim. The commit rate there varies by up to 20\% from one 15\,s period
+to the next, far beyond the controller's 2.5\% margin. The controller therefore reacts to noise:
+a lucky period counts as a gain, the next one as a drop, and $F$ moves back and forth instead of
+descending. The two nodes also tune their caps independently, although they serve the same global
+transactions, and their caps can diverge widely, for instance 0.7 and 5.7 at 2\,ms and 150 threads.
+A cap per branch rather than per node, coordination between the caps of the branches of a
+transaction, and a controller that is robust to noise are left as future work
+(\cref{ch:conclusion}).

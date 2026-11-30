@@ -2,3 +2,8 @@
 % - durable storage: fsync on, and logging + crash recovery in the shim;
 % - databases on separate machines, with a real network delay between a shim and its database;
 % - other database systems behind the shim (MongoDB, PostgreSQL), through the key-value interface.
+% Future work, promised in the Evaluation chapter (sec:rtt-cascades):
+% - a fanout cap per branch rather than per shim node;
+% - coordinating the caps of the branches of a transaction (the nodes tune theirs independently);
+% - a controller robust to noise (at 2 ms / 1200 threads the commit rate varies by up to 20 %
+%   per period, beyond the 2.5 % margin, so F oscillates instead of descending).
