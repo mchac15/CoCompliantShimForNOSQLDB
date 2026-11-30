@@ -1,65 +1,122 @@
-\section{Adaptive Fanout Cap}
-\label{sec:impl-fanout}
+This chapter describes how the shim is deployed and built. \Cref{sec:architecture} presents the
+architecture of the system and the assumptions behind it, \cref{sec:seata} how the shim is
+integrated into Seata, and \cref{sec:shim-internals} the main implementation choices inside the
+shim.
 
-Uncapped speculation grants every lock as soon as the transactions ahead have executed. This pays
-off at low contention, where aborts are rare and every grant saves a wait. As contention grows,
-however, more transactions depend on each uncommitted writer, so each abort dooms more of them,
-and the dependents of a doomed transaction are doomed in turn. Beyond some point the work lost to
-cascades exceeds the waiting saved, and the speculative shim falls behind the non-speculative one.
-Where that point lies depends on the workload and on the number of concurrent transactions, so no
-fixed amount of speculation suits every setting. The adaptive fanout cap addresses this in two
-parts: a cap on the number of dependents of each writer, which bounds how far a single abort can
-cascade, and a controller that adjusts the cap at run time.
+\section{System Architecture}
+\label{sec:architecture}
 
-\paragraph{Counting dependents.} When a lock could be granted (the node ahead is ready), the shim
-determines the writers whose abort would doom the grantee on that key: the holders of the
-EXCLUSIVE nodes ahead of its own that have not yet committed, back to the first blind write, since
-a blind write depends on no earlier value. These are exactly the transactions whose cascade would
-reach the grantee (\cref{sec:termination}). A blind write itself depends on nobody, so it is never
-limited. Each writer counts its running dependents, and a transaction that depends on the same
-writer through several keys counts only once. The grant is admitted only if none of these writers
-has reached its cap, in which case the grantee is added to the dependents of all of them at once;
-otherwise it is refused and the transaction keeps waiting. A dependent stops counting when it
-commits or aborts, and a writer stops limiting anyone once it is committing, since it can no longer
-abort. Both events wake up the refused transactions.
+The system consists of four kinds of components. The \emph{application servers} run the business
+logic: they start global transactions and send each operation to the right data source as the
+transaction proceeds. Each of them embeds Seata's transaction manager, which begins and ends global
+transactions, and its resource manager, which drives the branches. The \emph{Seata transaction
+coordinator} registers the branches of each global transaction and runs 2PC over them. The
+\emph{shim nodes} host the shims, one per data source, and the \emph{database servers} store the
+data. A shim acts as a wrapper of its database: it receives every request of the subtransactions on
+that data source, performs the concurrency control, and reads from and writes to the database. A
+shim node can run on the database server itself or on a separate machine next to it, and one node
+can host the shims of several databases.
+% \begin{figure}[ht] ... application servers (TM + RM), TC, shim nodes, database servers ...
+%   \label{fig:architecture} \end{figure}
 
-\paragraph{A fractional cap.} The cap $F$ is a real number rather than an integer, so that the
-controller can adjust it in fine steps. Each writer draws its own integer cap once, the first time
-a transaction asks to depend on it: $\lfloor F \rfloor$, plus one with probability
-$F - \lfloor F \rfloor$, which gives $F$ dependents per writer on average. The cap is drawn once and
-then fixed, since a refused transaction re-checks it on every wake-up and would otherwise eventually
-get through on a lucky draw.
+The design assumes that the shims, and the databases behind them, do not run on the same machine as
+the application servers. Since multi-database transactions span databases owned by different
+services, these databases are not necessarily in the same rack, or even in the same data center, as
+the application. Every message between an application server and a shim, whether an operation or a
+2PC message, therefore pays a network round trip. This round trip lengthens the window between the
+end of a subtransaction's execution and its commit, which is precisely the window that speculation
+exploits. The evaluation emulates it with a fixed delay on every message between the client and the
+shims, half before the request and half after the reply, and also runs without it, to show when
+speculation helps and when it does not.
 
-\paragraph{The deadlock guard.} A refused grant makes a transaction wait for a writer's commit,
-like the non-speculative shim. That writer may be younger, and its commit may itself wait, in
-prepare on another shim, for the refused transaction: a cross-shim cycle that only the timeout
-would break, stalling the shim meanwhile. To keep every wait for a commit going from a younger to an
-older transaction, as wait-die does for prepare (\cref{sec:deadlocks}), a refused grant that would
-wait for a younger transaction is granted anyway, past the cap. The transaction still counts as a
-dependent, so the counts stay exact.
+The prototype runs every component on a single machine. Each database is a MySQL server in a Docker
+container, which the shim uses as a plain key-value store: one table per table of the shim, with a
+key and a value column, read and written with single-row statements. Every statement runs on its
+own in autocommit mode, since the shim, not the database, performs the concurrency control. There is
+no added delay between a shim and its database, and the database runs with fsync disabled, so
+commits do not wait for the disk. Since crash recovery is out of scope, the
+shim keeps all its state in memory and logs nothing. A deployment with durable storage, on separate
+machines, would add latency to both the commit and the accesses to the store, which could change the
+results, in either direction; it is left as future work.
 
-\paragraph{The controller.} Each shim runs a controller in the background that adjusts $F$ by
-hill-climbing on the shim's commit rate. A single step changes the commit rate by only a few
-percent, which is within the noise of one measurement period, so comparing each period with the
-previous one would see most steps as having no effect. The controller therefore compares each
-period with an \emph{anchor}: the last value of $F$ that made a clear difference, together with the
-commit rate measured there. Small effects of successive steps add up until they become visible
-against the anchor. At the end of every period:
-\begin{itemize}[leftmargin=*]
-  \item if the commit rate is clearly higher than the anchor's, this $F$ becomes the anchor and $F$
-        takes a big step further in the same direction;
-  \item if it is clearly lower, $F$ returns to the anchor and the direction reverses;
-  \item otherwise $F$ takes a small step in the same direction, and after a few such steps without a
-        clear effect, the current $F$ becomes the anchor and the direction reverses, since $F$
-        matters little in this region.
-\end{itemize}
-A step multiplies or divides $F$ by a constant factor, and $F$ stays below a maximum. Below a
-minimum, $F$ drops to $0$, where no grant speculates except those forced by the deadlock guard, and
-a step up from $0$ goes back to the minimum. The first commits of each period are not counted, since
-the transactions in flight at the change still ran under the previous $F$.
+\section{Integration into Seata}
+\label{sec:seata}
 
-\paragraph{Parameters.} The evaluation uses the following settings: $F$ starts at 2 and ranges from
-0 (below 0.25) to 8; a change of the commit rate counts as clear above 2.5\%; a big step multiplies
-or divides $F$ by 1.4 and a small step by 1.2; the controller re-anchors after 4 small steps without
-a clear effect; and a period lasts 15\,s, the first 3\,s of which are not counted. Under load, $F$
-settles within about 100 to 150\,s.
+Seata's XA mode is how it drives relational databases as 2PC participants, and the shim plugs into
+it in the same way. The application wraps the pool of a database in Seata's XA data-source proxy.
+When a connection of that pool joins a global transaction, Seata registers a branch with the
+coordinator and starts an XA transaction on the database. On commit of the local part, it ends the XA
+transaction and prepares it, which is phase 1 of 2PC; the coordinator's decision then arrives as an
+XA commit or an XA rollback. \Cref{tab:xa-mapping} shows how these XA calls map onto the requests of
+the shim.
+
+\begin{table}[ht]
+  \centering
+  \begin{tabular}{@{}ll@{}}
+    \toprule
+    XA call issued by Seata & Request to the shim \\
+    \midrule
+    \texttt{start(xid)}                  & \texttt{start} \\
+    \texttt{get} / \texttt{put} on the connection & \texttt{get} / \texttt{get\_for\_update} / \texttt{put} \\
+    \texttt{end(xid)}                    & \texttt{end} \\
+    \texttt{prepare(xid)}                & \texttt{prepare} (YES: \texttt{XA\_OK}, NO: rollback) \\
+    \texttt{commit(xid)}                 & \texttt{commit} \\
+    \texttt{rollback(xid)}               & \texttt{abort} \\
+    \bottomrule
+  \end{tabular}
+  \caption{How Seata's XA calls map onto the requests of the shim.}
+  \label{tab:xa-mapping}
+\end{table}
+
+To Seata, the shim looks like a database reached through a JDBC driver. The shim's driver offers a
+data source whose URL, of the form \texttt{jdbc:coshim://host:port/database}, names the shim node
+and the database instead of a database server. Its connections expose a key-value interface,
+\texttt{get}, \texttt{get\_for\_update} and \texttt{put} on a table and a key, instead of SQL, and
+its XA resource turns every XA call into the corresponding request to the shim. Seata needs only two
+small changes to accept such a data source, both generic. First, Seata derives the database type and
+the driver from the JDBC URL, and only knows SQL databases; it now falls back to the URL's
+subprotocol (\texttt{coshim}) for URLs it does not recognize. Second, its XA data-source proxy
+obtains the XA connection through a hook that a data source can override, so that the shim's proxy,
+a subclass of Seata's, supplies its own. Everything else is stock Seata: the same resource manager,
+the same coordinator path and the same 2PC, so a single global transaction can mix relational
+branches and shim branches.
+
+The resource manager reaches a shim node over TCP. Each connection first authenticates with a
+token shared with the node, and can be restricted to a list of allowed client addresses. It then
+carries one request at a time, each with its reply: the operation, the transaction identifier, and
+the key and value if any; the reply carries the result, or reports that the shim aborted the
+transaction. The driver serializes the requests of a connection, which enforces the assumption of
+\cref{sec:design-overview} that the requests of one subtransaction never overlap.
+
+\section{Inside the Shim}
+\label{sec:shim-internals}
+
+The shim is written in Java. Each shim node serves every connection on a thread of its own, and a
+request runs on the thread of its connection, so a request that waits for a lock blocks only that
+thread.
+
+\paragraph{Fine-grained latching.} The design treats each step on the chains as atomic
+(\cref{alg:lock,alg:prepare,alg:abort}). A single latch over the whole lock map would provide this
+but serialize the shim, so the implementation latches per key instead. The lock map is a concurrent
+hash map, and every change to the chain of a key runs inside an atomic computation on that key's
+entry, which also creates the chain when it is missing and removes it once it is empty. A thread
+holds at most one key at a time; within it, it may take the chain's monitor and then a
+transaction's monitor, always in this order, which rules out deadlocks between latches. Requests on
+different keys thus never contend. The few steps that span several keys, commit and abort, release
+their keys one at a time. This keeps the atomicity the design needs: commit applies all its writes
+to the store before releasing any key, and abort marks a transaction aborted before touching any
+key, then performs the cascade and the release of each key in the same critical section.
+
+\paragraph{Waiting and waking up.} The waits of \cref{alg:lock,alg:prepare} use Java's monitors, the
+equivalent of condition variables. A waiting thread sleeps on the monitor of the key's chain, with a
+timeout in the execution phase. Every change that can end a wait signals that monitor: a node
+leaving the chain, a node inserted ahead of a waiter by an upgrade, or a change in the status of one
+of its holders, after which the shim
+signals the chain of every key the transaction holds. A woken thread always re-checks its condition,
+re-reading its predecessor, since the change may concern another waiter or leave the chain in a
+state that still requires waiting.
+
+\paragraph{One code base for both shims.} The speculative and non-speculative shims are the same
+class, selected by a flag. The flag sets which states count as ready for a lock grant
+(\cref{sec:lock-acquisition}) and disables cascades and the fanout cap in the non-speculative shim,
+where they cannot occur. The two shims therefore differ only in the effect the evaluation measures.
