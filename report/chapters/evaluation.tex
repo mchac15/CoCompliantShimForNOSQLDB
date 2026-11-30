@@ -17,8 +17,7 @@ one after the other, but the second starts as soon as the first has sent its las
 the first one's end and prepare proceed in the background. Each branch reads 5 keys and writes 5
 keys of a table of 100{,}000 keys. Accesses are skewed: 95\% of them go to a hot range of 5\% of the
 keys, and within each range keys are drawn uniformly. Writes are read-modify-writes, and every read
-of a key that the branch writes later is a get-for-update (\cref{sec:upgrades}). The client adds no
-think time between operations. Instead, every message between the client and a shim, operations and
+of a key that the branch writes later is a get-for-update (\cref{sec:upgrades}). Every message between the client and a shim, operations and
 2PC messages alike, pays an emulated network round trip, half before the request and half after its
 reply. The evaluation uses round-trip times of 2, 10 and 30\,ms.
 
@@ -290,3 +289,4 @@ transactions, and their caps can diverge widely, for instance 0.7 and 5.7 at 2\,
 A cap per branch rather than per node, coordination between the caps of the branches of a
 transaction, and a controller that is robust to noise are left as future work
 (\cref{ch:conclusion}).
+
