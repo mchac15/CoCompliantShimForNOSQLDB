@@ -12,14 +12,21 @@ It hosts the Seata transaction coordinator, two shim nodes with one shim each, t
 servers in Docker with fsync disabled, one behind each shim, and the benchmark client
 (\cref{sec:architecture}).
 
-\paragraph{Workload.} Every global transaction has two branches, one on each shim. The branches run
-one after the other, but the second starts as soon as the first has sent its last operation, while
-the first one's end and prepare proceed in the background. Each branch reads 5 keys and writes 5
-keys of a table of 100{,}000 keys. Accesses are skewed: 95\% of them go to a hot range of 5\% of the
-keys, and within each range keys are drawn uniformly. Writes are read-modify-writes, and every read
-of a key that the branch writes later is a get-for-update (\cref{sec:upgrades}). Every message between the client and a shim, operations and
+\paragraph{Workload.} Every global transaction consists of several branches, each on a shim chosen at
+random and on a table of its own, of 100{,}000 keys. The branches run one after the other, but each
+starts as soon as the previous one has sent its last operation, while the previous one's end and
+prepare proceed in the background. Half of a branch's operations are reads and half are writes.
+Writes are read-modify-writes, and every read of a key that the branch writes later is a
+get-for-update (\cref{sec:upgrades}). Every message between the client and a shim, operations and
 2PC messages alike, pays an emulated network round trip, half before the request and half after its
-reply. The evaluation uses round-trip times of 2, 10 and 30\,ms.
+reply.
+
+\paragraph{Varied parameters.} The experiments of \cref{sec:results} differ only in three
+parameters, which each subsection states: the number of branches per transaction, which of them are
+\emph{hot}, and the round-trip time. A hot branch sends 95\% of its accesses to a hot range of 5\% of
+its table's keys, drawing keys uniformly within each range; any other branch draws its keys uniformly
+over the whole table. The \emph{baseline} has two branches, both hot, of 5 reads and 5 writes each,
+and a round-trip time of 10\,ms.
 
 \paragraph{Clients and measurements.} Each client thread runs one global transaction at a time and
 retries an aborted one as a new global transaction, with 50 to 3{,}200 threads. All shims use
@@ -102,6 +109,9 @@ settles within about 100 to 150\,s.
 
 \subsection{Impact of the Round-Trip Time}
 \label{sec:rtt}
+
+\paragraph{Setup.} The baseline workload (two branches, both hot), at round-trip times of 2, 10 and
+30\,ms, with 50 to 1{,}200, 2{,}400 and 3{,}200 client threads respectively.
 
 Speculation saves the time a transaction waits for its predecessors between the end of their
 execution and their commit. Under 2PC this window is made of round trips (end, prepare, vote,
