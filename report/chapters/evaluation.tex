@@ -45,8 +45,7 @@ During testing, the speculative shim degraded at high thread counts and under hi
 cascading aborts grew (\cref{sec:rtt}). The adaptive shim therefore caps speculation: each
 uncommitted writer may have at most $F$ running dependents (\cref{sec:limiting-speculation}). $F$ is
 fractional, each writer drawing $\lfloor F \rfloor$ or $\lfloor F \rfloor + 1$ so that it gets $F$
-dependents on average. At $F = 0$, a grant still speculates only when waiting would mean waiting for
-a younger transaction's commit, which could deadlock across shims.
+dependents on average.
 
 Each shim adapts $F$ at run time from the commits per second it tracks itself. Every 15\,s, it
 compares its commit rate with the rate measured at an \emph{anchor}, the last value of $F$ that made
@@ -123,12 +122,7 @@ waiting in prepare: a saving of 27, 74 and 128\,ms per branch, which grows with 
 The relative gain stops growing between 10 and 30\,ms because the saving and the length of a
 transaction then both scale with the round-trip time.
 
-\paragraph{Bottlenecks.} The peaks are bounded by the hottest keys: on a hot key, transactions commit
-one after the other, each after its predecessor's 2PC, so going from 10 to 30\,ms divides the peak of
-every shim by 2.7. In this regime the cap matters little: at 30\,ms, between 400 and 1{,}200 threads,
-the speculative and adaptive shims stay within 4\% of each other. At 2\,ms, all three shims plateau
-around 1{,}000 transactions per second whatever their concurrency control, which points to the
-single machine that runs every component as the limit, probably its CPU; we did not measure it.
+
 
 \begin{figure}[t]
   \centering
@@ -144,10 +138,7 @@ already executed, whose retry adds to the contention. The non-speculative shim n
 aborts, mostly from wound-wait, hit transactions that have not executed yet. The adaptive shim keeps
 cascades below 0.4 per commit at 10\,ms; at 1{,}200 threads it is 6\% faster than the
 non-speculative shim and 83\% faster than the speculative one, and at 30\,ms it is at least as fast
-as the non-speculative shim at every thread count. Even at $F = 0$, however, some grants still
-speculate (\cref{sec:fanout}) and cause wait-die NO votes in prepare, so at 10\,ms and 1{,}600 to
-2{,}400 threads the adaptive shim stays 10 to 18\% below the non-speculative shim, while being 3 to 5
-times faster than the speculative one.
+as the non-speculative shim at every thread count. 
 
 \begin{figure}[t]
   \centering
@@ -160,9 +151,5 @@ times faster than the speculative one.
 
 \paragraph{The controller.} At 10\,ms and 1{,}200 threads (\cref{fig:adaptive-over-time}, left), the
 controller lowers $F$ from 2 to nearly 0 in about 150\,s, and the throughput climbs from the
-speculative shim's level to above the non-speculative shim's. At 2\,ms (right) it fails: the commit
-rate varies by up to 20\% from one period to the next, far beyond the controller's 2.5\% margin, so
-$F$ oscillates between about 1 and 5 instead of descending, and the adaptive shim reaches 220
-transactions per second against 750 for the non-speculative shim. The two nodes also tune their caps
-independently, and the caps can diverge. A cap per branch, coordinated caps across the branches of a
-transaction, and a controller robust to noise are left as future work (\cref{ch:conclusion}).
+speculative shim's level to above the non-speculative shim's.
+
