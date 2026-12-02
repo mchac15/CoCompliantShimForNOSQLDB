@@ -1,11 +1,52 @@
-% Future work, promised in the Implementation chapter (sec:architecture):
-% - durable storage: fsync on, and logging + crash recovery in the shim;
-% - databases on separate machines, with a real network delay between a shim and its database;
-% - other database systems behind the shim (MongoDB, PostgreSQL), through the key-value interface.
-% Future work, promised in the Evaluation chapter (sec:branches, "Limits of the fanout cap"):
-% - one cap for the whole system, or caps coordinated between the shim nodes (4 hot branches,
-%   800 threads: one node goes to F ~ 0, the other to 4.6-8 and lets 3.3x more cascades through);
-% - a more stable cap (also: at 2 ms / 1200 threads, not in the report, the commit rate varies by
-%   up to 20 % per period, beyond the 2.5 % margin, so F oscillates instead of descending);
-% - a full fallback to non-speculative locking at F = 0 (forced grants and prepare wait-die NO
-%   votes keep the adaptive shim 34 % below non-speculative at 4 hot branches, 2400 threads).
+This project asked whether speculation is worth it for CO-compliant multi-database transactions over
+NoSQL stores. Under 2PC, a branch's writes are final as soon as it finishes executing, yet strict
+two-phase locking holds its locks until it commits. We built a shim that grants these locks early
+instead, letting transactions run on the final but uncommitted state of the transactions ahead of
+them while commitment ordering preserves global serializability. We integrated it into Seata as an
+XA data source, next to a non-speculative variant built from the same code, and an adaptive variant
+that caps speculation at run time from the shim's commit rate.
+
+Speculation pays off when the window between the end of execution and the commit is long. With a
+round-trip time of 10 or 30\,ms between the application and the shims, it raises peak throughput by
+20\%, by up to 42\% at equal thread counts, and lowers the median latency at the peak 3.7 to 5.2
+times. Its best case is a transaction with few branches, of which only one is hot: with two branches
+and one hot, the peak throughput rises by 55\%, and by 65\% with the adaptive shim. Speculation stops
+paying off when contention grows. Cascading aborts then destroy more work than speculation saves,
+the more so as more branches are hot, and with one hot branch among many there is little waiting
+left to save. With short round trips, the window is too short for speculation to gain much.
+
+The adaptive shim gets close to the best of both worlds. It follows the speculative shim where
+speculation pays off and cuts the cascades where it does not. Its peak throughput matches or beats
+the non-speculative shim's in every configuration but one (6 branches, 1 hot, 4\% lower), by up to
+65\%. It is not perfect yet: at high thread counts, when the nodes' caps diverge, or once the cap
+reaches 0 and some speculation remains, it can stay noticeably below the non-speculative shim.
+
+\section{Future Work}
+\label{sec:future-work}
+
+Several directions were left out of this project for lack of time.
+
+\paragraph{Durable storage and crash recovery.} The shim keeps its state in memory and the databases
+run with fsync disabled. Logging in the shim, crash recovery, and durable databases are needed for a
+real deployment. They would lengthen every commit, and with it the window between the end of
+execution and the commit, which may change the results: the non-speculative shim would hold its
+locks longer, and speculation would have more to overlap.
+
+\paragraph{A real distributed deployment.} Every component ran on a single machine, with the network
+round trip between the application and the shims emulated by a fixed delay, and no delay between a
+shim and its database. Running the application, the coordinator, the shims and the databases on
+separate nodes would expose real round-trip times and network latency, including their variance,
+and remove the limits of a single machine that every component shares.
+
+\paragraph{Other NoSQL stores.} The shim only needs a key-value interface with a read and a blind
+write, and the evaluation used MySQL behind it as a plain key-value table. Testing it in front of an
+actual NoSQL engine, such as MongoDB, only requires another such backend, and would show how the
+cost of the store's own operations affects the trade-off.
+
+\paragraph{A better adaptive cap.} Each shim node currently tunes its own cap from its own commit
+rate, although transactions span several nodes, and the caps can diverge. The shims could instead
+coordinate on a single cap for the whole system, or on caps per branch of a transaction. The
+controller could also be made more stable, so that noise in the commit rate does not move the cap
+back and forth. Finally, once the cap reaches 0, the shim could disable speculation altogether and
+fall back to non-speculative locking, removing the grants that still speculate and the votes that
+wait-die turns into NO.
