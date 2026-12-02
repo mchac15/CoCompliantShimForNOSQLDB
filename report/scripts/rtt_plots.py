@@ -3,12 +3,11 @@
 usage: rtt_plots.py <sweep-final dir> <output dir>
 """
 import csv, glob, os, re, sys
-from collections import Counter, defaultdict
+from collections import defaultdict
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.ticker import FixedLocator, NullLocator, FuncFormatter
 
 ROOT, OUT = sys.argv[1], sys.argv[2]
 os.makedirs(OUT, exist_ok=True)
@@ -38,23 +37,16 @@ plt.rcParams.update({
 })
 
 
+# thread counts left out of the report: 2 ms at 1200 threads
+EXCLUDED = {("rtt2", 1200)}
+
+
 def summary(cfg):
     rows = defaultdict(dict)
     for r in csv.DictReader(open(f"{ROOT}/{cfg}/merged/summary.csv")):
-        rows[NAME[r["variant"]]][int(r["threads"])] = r
+        if (cfg, int(r["threads"])) not in EXCLUDED:
+            rows[NAME[r["variant"]]][int(r["threads"])] = r
     return rows
-
-
-def thread_axis(ax, ts):
-    # a sparse, doubling set of ticks within the measured range, so the labels never collide
-    ticks = [t for t in (50, 100, 200, 400, 800, 1600, 3200) if ts[0] <= t <= ts[-1]]
-    if ts[-1] not in ticks and ts[-1] / ticks[-1] >= 1.9:
-        ticks.append(ts[-1])
-    ax.set_xscale("log")
-    ax.xaxis.set_major_locator(FixedLocator(ticks))
-    ax.xaxis.set_minor_locator(NullLocator())
-    ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{int(v)}"))
-    ax.tick_params(axis="x", labelsize=6.5)
 
 
 def legend_top(fig):
@@ -62,23 +54,7 @@ def legend_top(fig):
     fig.legend(handles=handles, loc="upper center", ncol=3, bbox_to_anchor=(0.5, 1.02))
 
 
-# Figure 1: throughput vs threads
-fig, axes = plt.subplots(1, 3, figsize=(6.5, 2.4))
-for ax, (cfg, title) in zip(axes, CFGS):
-    s = summary(cfg)
-    for shim in ORDER:
-        ts = sorted(s[shim])
-        ax.plot(ts, [float(s[shim][t]["tps"]) for t in ts], **STYLE[shim])
-    thread_axis(ax, sorted(s["nonspec"]))
-    ax.set_ylim(bottom=0)
-    ax.set_title(title, fontsize=8.5)
-    ax.set_xlabel("client threads")
-axes[0].set_ylabel("throughput (txn/s)")
-legend_top(fig)
-fig.tight_layout(rect=(0, 0, 1, 0.92))
-fig.savefig(f"{OUT}/rtt-throughput.pdf", bbox_inches="tight")
-
-# Figure 2: median transaction latency vs throughput
+# Figure 1: median transaction latency vs throughput, one point per thread count
 fig, axes = plt.subplots(1, 3, figsize=(6.5, 2.4))
 for ax, (cfg, title) in zip(axes, CFGS):
     s = summary(cfg)
@@ -96,42 +72,7 @@ fig.tight_layout(rect=(0, 0, 1, 0.92))
 fig.savefig(f"{OUT}/rtt-latency.pdf", bbox_inches="tight")
 
 
-# Figure 3: cascade aborts per committed transaction (measured window)
-def cascades(cfg):
-    out = defaultdict(dict)
-    for sub in ("base", "adaptive"):
-        for f in glob.glob(f"{ROOT}/{cfg}/{sub}/txns-t*-skew0.95.csv"):
-            t = int(re.search(r"txns-t(\d+)-", f).group(1))
-            c, n = Counter(), Counter()
-            for r in csv.DictReader(open(f)):
-                v = NAME[r["variant"]] if sub == "base" else "adaptive"
-                c[v] += r["causes"].split(";").count("shim_cascade")
-                n[v] += r["outcome"] == "COMMITTED"
-            for v in n:
-                out[v][t] = c[v] / max(n[v], 1)
-    return out
-
-
-fig, axes = plt.subplots(1, 3, figsize=(6.5, 2.4), sharey=True)
-top = 0
-for ax, (cfg, title) in zip(axes, CFGS):
-    c = cascades(cfg)
-    for shim in ("spec", "adaptive"):
-        ts = sorted(c[shim])
-        ax.plot(ts, [c[shim][t] for t in ts], **STYLE[shim])
-        top = max(top, max(c[shim].values()))
-    thread_axis(ax, sorted(c["spec"]))
-    ax.set_title(title, fontsize=8.5)
-    ax.set_xlabel("client threads")
-axes[0].set_ylim(0, top * 1.05)
-axes[0].set_ylabel("cascade aborts per commit")
-handles = [plt.Line2D([], [], **STYLE[s]) for s in ("spec", "adaptive")]
-fig.legend(handles=handles, loc="upper center", ncol=2, bbox_to_anchor=(0.5, 1.02))
-fig.tight_layout(rect=(0, 0, 1, 0.92))
-fig.savefig(f"{OUT}/rtt-cascades.pdf", bbox_inches="tight")
-
-
-# Figure 4: the adaptive shim over time, a case where it works and one where it does not
+# Figure 2: the adaptive shim over time, where speculation pays off and where it does not
 def series(path, variant=None):
     pts = []
     for r in csv.DictReader(open(path)):
@@ -163,7 +104,7 @@ def fanout(cfg, t):
     return nodes
 
 
-CASES = [("base", 1200, "RTT 10 ms, 1200 threads"), ("rtt2", 1200, "RTT 2 ms, 1200 threads")]
+CASES = [("base", 400, "RTT 10 ms, 400 threads"), ("base", 1200, "RTT 10 ms, 1200 threads")]
 fig, axes = plt.subplots(2, 2, figsize=(6.5, 3.6), sharex=True, gridspec_kw={"height_ratios": [3, 2]})
 for col, (cfg, t, title) in enumerate(CASES):
     s = summary(cfg)
@@ -190,6 +131,7 @@ for col, (cfg, t, title) in enumerate(CASES):
     ax.set_xlabel("seconds since the start of the run")
     if col == 0:
         ax.set_ylabel("fanout cap $F$")
+    else:
         ax.legend(loc="upper right", fontsize=7)
 fig.tight_layout()
 fig.savefig(f"{OUT}/adaptive-over-time.pdf", bbox_inches="tight")
