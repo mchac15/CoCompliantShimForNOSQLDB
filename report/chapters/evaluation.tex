@@ -1,7 +1,8 @@
 This chapter compares the three shims: the non-speculative shim, the speculative shim without any
 cap, and the adaptive shim. \Cref{sec:setup} describes the experimental setup and
 \cref{sec:fanout} the adaptive fanout cap that the adaptive shim adds. \Cref{sec:rtt} then shows how
-the round-trip time between the application and the shims decides when speculation pays off.
+the round-trip time between the application and the shims decides when speculation pays off, and
+\cref{sec:branches} how the number of branches, and how many of them are hot, do.
 
 \section{Experimental Setup}
 \label{sec:setup}
@@ -151,3 +152,74 @@ between 3 and 8, and the adaptive shim matches the speculative shim's throughput
 non-speculative shim's. At 1{,}200 threads (right), where cascades dominate, it lowers $F$ from 2 to
 nearly 0 in about 150\,s, and the throughput climbs from the speculative shim's level to above the
 non-speculative shim's.
+
+\subsection{Number of Branches and Hot Branches}
+\label{sec:branches}
+
+\paragraph{Setup.} A round-trip time of 10\,ms, with 2, 4 or 6 branches per transaction, of 5, 3 and
+2 reads and as many writes each. Either every branch is hot, or only the first one is and the others
+draw their keys uniformly. Each configuration runs with 50 to 2{,}400 client threads (3{,}500 for
+6 branches).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{branches-latency}
+  \caption{Median transaction latency against throughput, one point per number of client threads,
+    for 2, 4 and 6 branches with one or all of them hot, at a round-trip time of 10\,ms (log scale
+    for the latency).}
+  \label{fig:branches-latency}
+\end{figure}
+
+\begin{table}[t]
+  \centering
+  \begin{tabular}{@{}lrrrrr@{}}
+    \toprule
+    & \multicolumn{5}{c}{Peak throughput (txn/s)} \\
+    \cmidrule(l){2-6}
+    Configuration & Non-spec. & Speculative & Gain & Adaptive & Gain \\
+    \midrule
+    2 branches, all hot (baseline) & 494 & 594 & $+20.1\%$ & 599 & $+21.2\%$ \\
+    2 branches, 1 hot              & 588 & 911 & $+55.0\%$ & 972 & $+65.3\%$ \\
+    4 branches, all hot            & 587 & 588 & $+0.2\%$  & 598 & $+1.9\%$  \\
+    4 branches, 1 hot              & 720 & 705 & $-2.2\%$  & 736 & $+2.2\%$  \\
+    6 branches, 1 hot              & 615 & 557 & $-9.4\%$  & 591 & $-3.9\%$  \\
+    \bottomrule
+  \end{tabular}
+  \caption{Peak throughput of each shim, i.e.\ its highest throughput over all thread counts, at a
+    round-trip time of 10\,ms. The gains compare each peak with the non-speculative shim's peak.}
+  \label{tab:branches-peaks}
+\end{table}
+
+\paragraph{The best case: two branches, one hot.} With two branches of which only the first is hot,
+speculation pays off most (\cref{fig:branches-latency}, \cref{tab:branches-peaks}). The peak
+throughput of the speculative shim is 55\% higher than the non-speculative shim's, and the adaptive
+shim's 65\% higher. At equal thread counts, the adaptive shim gains up to 78\% (at 600 threads), and
+the speculative shim stays ahead up to 1{,}200 threads, twice as many as when both branches are hot.
+At the peaks, the median latency is 3.2 times lower with speculation (0.55\,s against 1.73\,s). Two
+effects combine. The hot branch is the first one, so its locks are held while the second branch
+executes and through the whole 2PC: there is a long window to overlap, and the non-speculative shim
+spends 51\,ms per branch waiting for locks at 400 threads, against 4\,ms plus 9\,ms in prepare with
+speculation. And since only one branch is hot, cascades stay rare, at most 0.11 per commit up to
+1{,}200 threads, against 1.9 when both branches are hot.
+
+\paragraph{More hot branches, more cascades.} A transaction aborts if any of its branches aborts,
+and with speculation every hot branch is another, independent chance of that happening: with $h$ hot
+branches that each abort with probability $p$, a transaction aborts with probability
+$1 - (1 - p)^h$, and every one of these aborts can cascade. With four hot branches, the speculative
+shim still gains up to 37\% at equal thread counts (at 400 threads), but it falls behind from 600
+threads on, and its cascades reach 2.8 per commit at 1{,}200 threads and 13.6 at 2{,}400. Its peak
+throughput is no better than the non-speculative shim's. The adaptive shim keeps cascades below 0.3
+per commit and stays far above the speculative shim at high thread counts (463 against 98
+transactions per second at 1{,}200 threads), but 19 to 34\% below the non-speculative shim from 800
+threads on.
+
+\paragraph{One hot branch among many.} With one hot branch among four or six, there are almost no
+cascades, but there is also little left to gain. Only one branch contends, and at 400 threads the
+non-speculative shim waits only 16 and 7\,ms per branch for locks, against 51\,ms with two branches.
+The throughput is bounded by the work of the transactions themselves, more branches and more 2PC
+messages, rather than by locking: the non-speculative shim plateaus at 600 to 720 transactions per
+second while hardly waiting for locks. The speculative shim's peak is then 2\% and 9\% lower than the
+non-speculative shim's, and its branches spend longer between their vote and their commit (162
+against 107\,ms per branch with six branches at 400 threads), which we have not fully explained. The
+adaptive shim stays close to the non-speculative shim, within 4\% of its peak. As the number of
+branches grows with a single hot one, the advantage of speculation thus shrinks and disappears.

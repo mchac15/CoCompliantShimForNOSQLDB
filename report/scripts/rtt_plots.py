@@ -8,6 +8,7 @@ from collections import defaultdict
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
 
 ROOT, OUT = sys.argv[1], sys.argv[2]
 os.makedirs(OUT, exist_ok=True)
@@ -63,6 +64,10 @@ for ax, (cfg, title) in zip(axes, CFGS):
         ax.plot([float(s[shim][t]["tps"]) for t in ts],
                 [float(s[shim][t]["txn_p50_us"]) / 1000 for t in ts], **STYLE[shim])
     ax.set_yscale("log")
+    # plain millisecond labels at 1-2-5 steps instead of 10^n with labelled minor ticks
+    ax.yaxis.set_major_locator(LogLocator(subs=(1, 2, 5)))
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
+    ax.yaxis.set_minor_formatter(NullFormatter())
     ax.set_xlim(left=0)
     ax.set_title(title, fontsize=8.5)
     ax.set_xlabel("throughput (txn/s)")
