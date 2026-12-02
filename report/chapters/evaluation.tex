@@ -213,6 +213,18 @@ per commit and stays far above the speculative shim at high thread counts (463 a
 transactions per second at 1{,}200 threads), but 19 to 34\% below the non-speculative shim from 800
 threads on.
 
+\paragraph{Limits of the fanout cap.} This gap shows two limits of the current cap. First, each shim
+node tunes its own cap from its own commit rate, although the branches of almost every transaction run
+on both nodes. At 800 threads the two caps diverge: one node lowers $F$ to nearly 0, while the other
+raises it to 8 and keeps it between 4.6 and 8, letting through 3.3 times as many cascades, which
+abort transactions on both nodes. A single cap for the whole system, or caps coordinated between the
+nodes, would keep one node from undoing the other's restraint. Second, even when both caps reach 0,
+as at 2{,}400 threads, the adaptive shim does not become the non-speculative one: a grant that would
+otherwise wait for a younger transaction's commit still speculates, to avoid a deadlock across shims,
+and prepare still votes NO under wait-die when a younger transaction ahead is undecided, which the
+non-speculative shim never does. A more stable cap, shared by the whole system, and a full fallback
+to non-speculative locking once the cap reaches 0, are left as future work (\cref{ch:conclusion}).
+
 \paragraph{One hot branch among many.} With one hot branch among four or six, there are almost no
 cascades, but there is also little left to gain. Only one branch contends, and at 400 threads the
 non-speculative shim waits only 16 and 7\,ms per branch for locks, against 51\,ms with two branches.

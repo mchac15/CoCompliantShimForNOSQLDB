@@ -2,8 +2,10 @@
 % - durable storage: fsync on, and logging + crash recovery in the shim;
 % - databases on separate machines, with a real network delay between a shim and its database;
 % - other database systems behind the shim (MongoDB, PostgreSQL), through the key-value interface.
-% Future work, promised in the Evaluation chapter (sec:rtt):
-% - a fanout cap per branch rather than per shim node;
-% - coordinating the caps of the branches of a transaction (the nodes tune theirs independently);
-% - a controller robust to noise (at 2 ms / 1200 threads the commit rate varies by up to 20 %
-%   per period, beyond the 2.5 % margin, so F oscillates instead of descending).
+% Future work, promised in the Evaluation chapter (sec:branches, "Limits of the fanout cap"):
+% - one cap for the whole system, or caps coordinated between the shim nodes (4 hot branches,
+%   800 threads: one node goes to F ~ 0, the other to 4.6-8 and lets 3.3x more cascades through);
+% - a more stable cap (also: at 2 ms / 1200 threads, not in the report, the commit rate varies by
+%   up to 20 % per period, beyond the 2.5 % margin, so F oscillates instead of descending);
+% - a full fallback to non-speculative locking at F = 0 (forced grants and prepare wait-die NO
+%   votes keep the adaptive shim 34 % below non-speculative at 4 hot branches, 2400 threads).
