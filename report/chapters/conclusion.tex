@@ -1,8 +1,8 @@
 This project asked whether speculation is worth it for CO-compliant multi-database transactions over
 NoSQL stores. Under 2PC, a branch's writes are final as soon as it finishes executing, yet strict
-two-phase locking holds its locks until it commits. We built a shim that grants these locks early
+two-phase locking holds its locks until it commits. A shim was built that grants these locks early
 instead, letting transactions run on the final but uncommitted state of the transactions ahead of
-them while commitment ordering preserves global serializability. We integrated it into Seata as an
+them while commitment ordering preserves global serializability. It was integrated into Seata as an
 XA data source, next to a non-speculative variant built from the same code, and an adaptive variant
 that caps speculation at run time from the shim's commit rate.
 
